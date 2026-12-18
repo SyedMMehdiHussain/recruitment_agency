@@ -1,0 +1,9 @@
+streamlit
+pandas
+google-genai
+python-dotenv
+pypdf
+python-docx
+mcp
+slack_bolt
+slack-sdk

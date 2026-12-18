@@ -1,0 +1,3459 @@
+from __future__ import annotations
+
+import csv
+import hashlib
+import hmac
+import io
+import json
+import os
+import re
+import secrets
+import smtplib
+import subprocess
+import sys
+from datetime import datetime, timedelta
+from email.message import EmailMessage
+from pathlib import Path
+
+import docx
+import pandas as pd
+import pypdf
+import streamlit as st
+from dotenv import load_dotenv
+
+import mcp_client_bridge
+
+# ---------------------------------------------------------------------------
+# Paths & CSV Schemas
+# ---------------------------------------------------------------------------
+BASE_DIR = Path(__file__).resolve().parent
+CANDIDATES_PATH = BASE_DIR / "candidates.csv"
+VACANCIES_PATH = BASE_DIR / "vacancies.csv"
+APPLICATIONS_PATH = BASE_DIR / "applications.csv"
+WITHDRAWALS_PATH = BASE_DIR / "withdrawals.csv"
+ADMIN_USERS_PATH = BASE_DIR / "admin_users.csv"
+CANDIDATE_USERS_PATH = BASE_DIR / "candidate_users.csv"
+WITHDRAWAL_REQUESTS_PATH = BASE_DIR / "withdrawal_requests.csv"
+EMAIL_LOGS_PATH = BASE_DIR / "email_logs.csv"
+SLACK_ACTIVITY_PATH = BASE_DIR / "slack_activity.csv"
+SLACK_SESSIONS_PATH = BASE_DIR / "slack_sessions.csv"
+SLACK_BOT_PATH = BASE_DIR / "slack_bot.py"
+SLACK_PID_FILE = BASE_DIR / ".slack_bot.pid"
+SLACK_LOG_FILE = BASE_DIR / "slack_bot.log"
+UPLOADED_CVS_DIR = BASE_DIR / "uploaded_cvs"
+
+CANDIDATES_COLUMNS = ["candidate_id", "name", "email", "skills", "years"]
+VACANCIES_COLUMNS = ["role_id", "role", "status", "closes", "description"]
+APPLICATIONS_COLUMNS = [
+    "application_id",
+    "candidate_id",
+    "candidate_name",
+    "email",
+    "role_applied",
+    "applied_date",
+    "status",
+    "interview_date",
+    "cv_filename",
+    "cv_match_pct",
+    "match_details",
+    "notes",
+]
+ADMIN_USERS_COLUMNS = ["username", "full_name", "password_hash", "created_at"]
+CANDIDATE_USERS_COLUMNS = ["candidate_id", "email", "name", "password_hash", "created_at"]
+WITHDRAWAL_REQUESTS_COLUMNS = [
+    "request_id",
+    "application_id",
+    "candidate_id",
+    "candidate_name",
+    "role_applied",
+    "reason",
+    "requested_at",
+    "approval_status",
+    "reviewed_by",
+    "reviewed_at",
+]
+EMAIL_LOGS_COLUMNS = [
+    "email_id",
+    "application_id",
+    "candidate_id",
+    "to_email",
+    "subject",
+    "body",
+    "delivery_status",
+    "sent_at",
+]
+SLACK_ACTIVITY_COLUMNS = [
+    "timestamp",
+    "event_type",
+    "channel",
+    "user_id",
+    "candidate_id",
+    "user_message",
+    "bot_reply",
+    "tools_used",
+]
+SLACK_SESSIONS_COLUMNS = ["slack_user_id", "candidate_id", "email", "name", "logged_in_at"]
+
+# Pipeline: submitted -> under_review -> shortlisted / rejected -> interview_scheduled -> hired / rejected
+PIPELINE_STAGES = [
+    "submitted",
+    "under_review",
+    "shortlisted",
+    "interview_scheduled",
+    "hired",
+]
+
+APPLICATION_STATUSES = [
+    "submitted",
+    "under_review",
+    "shortlisted",
+    "rejected",
+    "interview_scheduled",
+    "hired",
+    "withdrawn",
+]
+
+ALLOWED_STATUS_TRANSITIONS: dict[str, list[str]] = {
+    "submitted": ["submitted", "under_review"],
+    "under_review": ["under_review", "shortlisted", "rejected"],
+    "shortlisted": ["shortlisted", "interview_scheduled", "rejected"],
+    "interview_scheduled": ["interview_scheduled", "hired", "rejected"],
+    "hired": ["hired"],
+    "rejected": ["rejected"],
+    "withdrawn": ["withdrawn"],
+}
+
+TERMINAL_STATUSES = {"hired", "rejected", "withdrawn"}
+ACTIVE_STATUSES = {"submitted", "under_review", "shortlisted", "interview_scheduled"}
+SLOT_HOLDING_STATUSES = {"shortlisted", "interview_scheduled"}
+CV_SHORTLIST_THRESHOLD = 75.0
+
+EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+INTERVIEW_TIME_SLOTS = [
+    "09:00",
+    "09:30",
+    "10:00",
+    "10:30",
+    "11:00",
+    "11:30",
+    "12:00",
+    "13:00",
+    "13:30",
+    "14:00",
+    "14:30",
+    "15:00",
+    "15:30",
+    "16:00",
+    "16:30",
+    "17:00",
+]
+
+DEFAULT_ROLE_DESCRIPTIONS: dict[str, str] = {
+    "react developer": (
+        "Role Overview: Build responsive, accessible web applications using modern React and TypeScript.\n"
+        "Key Responsibilities: Architect reusable UI components, integrate REST and GraphQL APIs, "
+        "optimize frontend performance, and write unit and integration tests.\n"
+        "Required Skills: React, TypeScript, JavaScript, Next.js, HTML5, CSS3, Redux, REST APIs, Jest, Git"
+    ),
+    "data analyst": (
+        "Role Overview: Transform business and HR datasets into actionable dashboards and executive insights.\n"
+        "Key Responsibilities: Write optimized SQL queries, build automated reporting pipelines, "
+        "design Power BI or Tableau visualizations, and partner with stakeholders on KPIs.\n"
+        "Required Skills: SQL, Python, Excel, Power BI, Tableau, Data Analysis, Statistical Modeling, Reporting"
+    ),
+    "hr officer": (
+        "Role Overview: Lead end-to-end recruitment, onboarding, employee relations, and HR operations.\n"
+        "Key Responsibilities: Manage full-cycle recruiting, screen candidates, coordinate interviews, "
+        "maintain HRIS and ATS records, and ensure policy and payroll compliance.\n"
+        "Required Skills: Talent Acquisition, Recruitment, Onboarding, HRIS, Employee Relations, "
+        "ATS Management, Policy Compliance, Payroll, Interviews, Communication"
+    ),
+    "ceo": (
+        "Role Overview: Provide executive leadership, company vision, and strategic growth across all divisions.\n"
+        "Key Responsibilities: Define corporate strategy, lead executive teams, manage board and investor "
+        "relations, drive P&L performance, and foster organizational culture.\n"
+        "Required Skills: Executive Leadership, Corporate Strategy, P&L Management, Board Relations, "
+        "Fundraising, Operations, Stakeholder Management, Business Development"
+    ),
+    "cfo": (
+        "Role Overview: Oversee financial strategy, budgeting, forecasting, risk management, and compliance.\n"
+        "Key Responsibilities: Lead FP&A, oversee audits and GAAP/IFRS reporting, manage cash flow and "
+        "capital allocation, and advise the CEO and board on financial performance.\n"
+        "Required Skills: Financial Modeling, FP&A, Budgeting, Forecasting, GAAP, IFRS, Audit, "
+        "Risk Management, Capital Allocation, Corporate Finance, Excel"
+    ),
+    "ml engineer": (
+        "Role Overview: Design, train, deploy, and monitor production machine learning systems at scale.\n"
+        "Key Responsibilities: Build ML training and inference pipelines, optimize deep learning and NLP "
+        "models, manage MLOps workflows, and deploy containerized services.\n"
+        "Required Skills: Python, Machine Learning, Deep Learning, PyTorch, TensorFlow, Scikit-learn, "
+        "MLOps, Docker, Kubernetes, SQL, NLP"
+    ),
+    "spring boot developer": (
+        "Role Overview: Develop scalable, secure enterprise backend microservices using Java and Spring Boot.\n"
+        "Key Responsibilities: Design RESTful APIs, manage JPA/Hibernate persistence, integrate Kafka or "
+        "messaging queues, write JUnit tests, and deploy containerized microservices.\n"
+        "Required Skills: Java, Spring Boot, Microservices, REST APIs, Hibernate, JPA, SQL, PostgreSQL, "
+        "Maven, Docker, JUnit, Git"
+    ),
+    "data scientist": (
+        "Role Overview: Apply statistical modeling, experimentation, and machine learning to solve product problems.\n"
+        "Key Responsibilities: Perform exploratory data analysis, design A/B tests, build predictive models "
+        "in Python, and communicate findings to product and engineering leaders.\n"
+        "Required Skills: Python, SQL, Machine Learning, Statistics, Pandas, Scikit-learn, "
+        "Data Visualization, A/B Testing, Feature Engineering, Predictive Modeling"
+    ),
+    "backend dev": (
+        "Role Overview: Build reliable, high-throughput backend APIs, data services, and cloud infrastructure.\n"
+        "Key Responsibilities: Architect REST/GraphQL endpoints, optimize relational and NoSQL databases, "
+        "implement authentication and caching, and maintain CI/CD pipelines.\n"
+        "Required Skills: Python, Node.js, Java, REST APIs, SQL, PostgreSQL, Redis, Docker, "
+        "Microservices, Git, CI/CD"
+    ),
+}
+
+SEED_CANDIDATES = [
+    {"candidate_id": "C-001", "name": "Ayesha Khan", "email": "ayesha.khan@example.com", "skills": "React, TypeScript, Next.js, Tailwind CSS", "years": "3"},
+    {"candidate_id": "C-002", "name": "Bilal Ahmed", "email": "bilal.ahmed@example.com", "skills": "SQL, Python, Excel, HR Analytics, Power BI", "years": "4"},
+    {"candidate_id": "C-003", "name": "Zainab Raza", "email": "zainab.raza@example.com", "skills": "Talent Acquisition, Onboarding, HRIS, Employee Relations", "years": "5"},
+    {"candidate_id": "C-004", "name": "Usman Tariq", "email": "usman.tariq@example.com", "skills": "JavaScript, React, Node.js, Recruitment Coordination", "years": "2"},
+    {"candidate_id": "C-005", "name": "Fatima Noor", "email": "fatima.noor@example.com", "skills": "Full-Cycle Recruiting, Policy Compliance, Payroll, Interviews", "years": "4"},
+    {"candidate_id": "C-006", "name": "Hamza Siddiqui", "email": "hamza.siddiqui@example.com", "skills": "SQL, Python, Tableau, Statistical Modeling", "years": "3"},
+    {"candidate_id": "C-007", "name": "Sara Malik", "email": "sara.malik@example.com", "skills": "React, Redux, GraphQL, Jest", "years": "4"},
+    {"candidate_id": "C-008", "name": "Omer Farooq", "email": "omer.farooq@example.com", "skills": "HR Operations, Sourcing, ATS Management, Communication", "years": "2"},
+    {"candidate_id": "C-009", "name": "Hina Javed", "email": "hina.javed@example.com", "skills": "React, JavaScript, HTML5, CSS3, REST APIs", "years": "3"},
+    {"candidate_id": "C-010", "name": "Kamran Yousuf", "email": "kamran.yousuf@example.com", "skills": "Recruitment, Screening, Training & Development, MS Office", "years": "3"},
+]
+
+SEED_VACANCIES = [
+    {"role_id": "JOB-001", "role": "React developer", "status": "open", "closes": "31 December", "description": DEFAULT_ROLE_DESCRIPTIONS["react developer"]},
+    {"role_id": "JOB-002", "role": "Data analyst", "status": "closed", "closes": "filled on 10 November", "description": DEFAULT_ROLE_DESCRIPTIONS["data analyst"]},
+    {"role_id": "JOB-003", "role": "HR officer", "status": "open", "closes": "31 December", "description": DEFAULT_ROLE_DESCRIPTIONS["hr officer"]},
+    {"role_id": "JOB-004", "role": "Data Scientist", "status": "open", "closes": "31 December", "description": DEFAULT_ROLE_DESCRIPTIONS["data scientist"]},
+]
+
+SEED_APPLICATIONS = [
+    {
+        "application_id": "APP-1001",
+        "candidate_id": "C-001",
+        "candidate_name": "Ayesha Khan",
+        "email": "ayesha.khan@example.com",
+        "role_applied": "React developer",
+        "applied_date": "2026-11-18",
+        "status": "withdrawn",
+        "interview_date": "",
+        "cv_filename": "",
+        "cv_match_pct": "",
+        "match_details": "",
+        "notes": "Strong frontend portfolio; pending tech lead review",
+    },
+    {
+        "application_id": "APP-1002",
+        "candidate_id": "C-002",
+        "candidate_name": "Bilal Ahmed",
+        "email": "bilal.ahmed@example.com",
+        "role_applied": "Data analyst",
+        "applied_date": "2026-11-02",
+        "status": "rejected",
+        "interview_date": "",
+        "cv_filename": "",
+        "cv_match_pct": "",
+        "match_details": "",
+        "notes": "Role filled on 10 November",
+    },
+    {
+        "application_id": "APP-1003",
+        "candidate_id": "C-003",
+        "candidate_name": "Zainab Raza",
+        "email": "zainab.raza@example.com",
+        "role_applied": "HR officer",
+        "applied_date": "2026-12-01",
+        "status": "interview_scheduled",
+        "interview_date": "2026-12-08 10:00",
+        "cv_filename": "",
+        "cv_match_pct": "",
+        "match_details": "",
+        "notes": "First-round HR screening confirmed",
+    },
+    {
+        "application_id": "APP-1004",
+        "candidate_id": "C-004",
+        "candidate_name": "Usman Tariq",
+        "email": "usman.tariq@example.com",
+        "role_applied": "React developer",
+        "applied_date": "2026-11-25",
+        "status": "submitted",
+        "interview_date": "",
+        "cv_filename": "",
+        "cv_match_pct": "",
+        "match_details": "",
+        "notes": "Applied before 30 November deadline",
+    },
+    {
+        "application_id": "APP-1005",
+        "candidate_id": "C-005",
+        "candidate_name": "Fatima Noor",
+        "email": "fatima.noor@example.com",
+        "role_applied": "HR officer",
+        "applied_date": "2026-12-02",
+        "status": "under_review",
+        "interview_date": "",
+        "cv_filename": "",
+        "cv_match_pct": "",
+        "match_details": "",
+        "notes": "4 years recruitment experience",
+    },
+    {
+        "application_id": "APP-1006",
+        "candidate_id": "C-006",
+        "candidate_name": "Hamza Siddiqui",
+        "email": "hamza.siddiqui@example.com",
+        "role_applied": "Data analyst",
+        "applied_date": "2026-11-05",
+        "status": "hired",
+        "interview_date": "",
+        "cv_filename": "",
+        "cv_match_pct": "",
+        "match_details": "",
+        "notes": "Accepted offer on 10 November",
+    },
+    {
+        "application_id": "APP-1007",
+        "candidate_id": "C-007",
+        "candidate_name": "Sara Malik",
+        "email": "sara.malik@example.com",
+        "role_applied": "React developer",
+        "applied_date": "2026-11-20",
+        "status": "withdrawn",
+        "interview_date": "",
+        "cv_filename": "",
+        "cv_match_pct": "",
+        "match_details": "",
+        "notes": "Candidate accepted another offer",
+    },
+    {
+        "application_id": "APP-1008",
+        "candidate_id": "C-008",
+        "candidate_name": "Omer Farooq",
+        "email": "omer.farooq@example.com",
+        "role_applied": "HR officer",
+        "applied_date": "2026-12-03",
+        "status": "submitted",
+        "interview_date": "",
+        "cv_filename": "",
+        "cv_match_pct": "",
+        "match_details": "",
+        "notes": "Requested evening interview slot",
+    },
+    {
+        "application_id": "APP-1009",
+        "candidate_id": "C-009",
+        "candidate_name": "Hina Javed",
+        "email": "hina.javed@example.com",
+        "role_applied": "React developer",
+        "applied_date": "2026-11-28",
+        "status": "interview_scheduled",
+        "interview_date": "2026-12-07 14:00",
+        "cv_filename": "",
+        "cv_match_pct": "",
+        "match_details": "",
+        "notes": "Technical round scheduled via Google Meet",
+    },
+    {
+        "application_id": "APP-1010",
+        "candidate_id": "C-010",
+        "candidate_name": "Kamran Yousuf",
+        "email": "kamran.yousuf@example.com",
+        "role_applied": "HR officer",
+        "applied_date": "2026-12-04",
+        "status": "submitted",
+        "interview_date": "",
+        "cv_filename": "",
+        "cv_match_pct": "",
+        "match_details": "",
+        "notes": "New application; skills match HR generalist criteria",
+    },
+    {
+        "application_id": "APP-1011",
+        "candidate_id": "C-002",
+        "candidate_name": "Bilal Ahmed",
+        "email": "bilal.ahmed@example.com",
+        "role_applied": "HR officer",
+        "applied_date": "2026-11-15",
+        "status": "under_review",
+        "interview_date": "",
+        "cv_filename": "",
+        "cv_match_pct": "",
+        "match_details": "",
+        "notes": "Re-applied after Data analyst role closed",
+    },
+    {
+        "application_id": "APP-1012",
+        "candidate_id": "C-004",
+        "candidate_name": "Usman Tariq",
+        "email": "usman.tariq@example.com",
+        "role_applied": "HR officer",
+        "applied_date": "2026-12-03",
+        "status": "submitted",
+        "interview_date": "",
+        "cv_filename": "",
+        "cv_match_pct": "",
+        "match_details": "",
+        "notes": "Secondary application submitted",
+    },
+]
+
+
+def _default_jd_for_role(role_title: str) -> str:
+    """Return a known detailed JD or synthesize a structured fallback JD for custom roles."""
+    key = (role_title or "").strip().lower()
+    if key in DEFAULT_ROLE_DESCRIPTIONS:
+        return DEFAULT_ROLE_DESCRIPTIONS[key]
+    clean = (role_title or "Specialist").strip()
+    return (
+        f"Role Overview: Serve as {clean} contributing to core engineering, operations, and business objectives.\n"
+        f"Key Responsibilities: Deliver high-quality {clean} initiatives, collaborate across teams, "
+        "document workflows, and maintain operational excellence.\n"
+        f"Required Skills: {clean}, Communication, Problem Solving, Project Management, Teamwork"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Password Hashing & Admin Auth Helpers
+# ---------------------------------------------------------------------------
+def hash_password(password: str) -> str:
+    """Hash a plaintext password using salted PBKDF2-SHA256."""
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 100_000)
+    return f"{salt.hex()}${digest.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    """Verify a plaintext password against a stored PBKDF2-SHA256 hash."""
+    try:
+        salt_hex, digest_hex = stored_hash.split("$", 1)
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(digest_hex)
+        actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 100_000)
+        return hmac.compare_digest(actual, expected)
+    except Exception:
+        return False
+
+
+def generate_random_password(length: int = 10) -> str:
+    """Generate a random alphanumeric password for new candidate portal accounts."""
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+    return "".join(secrets.choice(alphabet) for _ in range(length))
+
+
+def authenticate_candidate_with_reason(email: str, password: str) -> tuple[dict | None, str]:
+    """Authenticate candidate by email & password and return (user_dict, failure_reason)."""
+    clean_email = (email or "").strip().lower()
+    if not clean_email:
+        return None, "Authentication failed: Email (Login ID) is required."
+    if not EMAIL_REGEX.match(clean_email):
+        return None, f"Authentication failed: '{clean_email}' is not a valid email address."
+    if not password:
+        return None, "Authentication failed: Password is required."
+
+    users_df = load_csv(CANDIDATE_USERS_PATH, CANDIDATE_USERS_COLUMNS)
+    matches = users_df[users_df["email"].str.strip().str.lower() == clean_email]
+    if matches.empty:
+        return (
+            None,
+            f"Authentication failed: No candidate account found for '{clean_email}'. "
+            "Apply for a role first to generate your password.",
+        )
+
+    row = matches.iloc[0]
+    if not verify_password(password, row["password_hash"].strip()):
+        return None, f"Authentication failed: Incorrect password for '{clean_email}'."
+
+    return {
+        "candidate_id": row["candidate_id"].strip(),
+        "email": row["email"].strip(),
+        "name": row["name"].strip(),
+    }, ""
+
+
+def authenticate_candidate(email: str, password: str) -> dict | None:
+    """Return matching candidate account dict if email and password are valid, else None."""
+    user_info, _ = authenticate_candidate_with_reason(email, password)
+    return user_info
+
+
+def authenticate_admin_with_reason(username: str, password: str) -> tuple[dict | None, str]:
+    """Authenticate admin by username & password and return (user_dict, failure_reason)."""
+    clean_user = (username or "").strip().lower()
+    if not clean_user:
+        return None, "Authentication failed: Username is required."
+    if not password:
+        return None, "Authentication failed: Password is required."
+
+    users_df = load_csv(ADMIN_USERS_PATH, ADMIN_USERS_COLUMNS)
+    matches = users_df[users_df["username"].str.strip().str.lower() == clean_user]
+    if matches.empty:
+        return None, f"Authentication failed: Admin user '{username.strip()}' does not exist."
+
+    row = matches.iloc[0]
+    if not verify_password(password, row["password_hash"].strip()):
+        return None, f"Authentication failed: Incorrect password for admin user '{row['username'].strip()}'."
+
+    return {
+        "username": row["username"].strip(),
+        "full_name": row["full_name"].strip(),
+    }, ""
+
+
+def authenticate_admin(username: str, password: str) -> dict | None:
+    """Return matching admin user row dict if credentials are valid, else None."""
+    user_info, _ = authenticate_admin_with_reason(username, password)
+    return user_info
+
+
+# ---------------------------------------------------------------------------
+# Sequential ID Generators
+# ---------------------------------------------------------------------------
+def _max_trailing_number(series: pd.Series, default: int = 0) -> int:
+    max_num = default
+    for val in series.astype(str):
+        match = re.search(r"(\d+)$", val.strip())
+        if match:
+            max_num = max(max_num, int(match.group(1)))
+    return max_num
+
+
+def next_candidate_id(candidates_df: pd.DataFrame, applications_df: pd.DataFrame | None = None) -> str:
+    """Generate the next collision-free sequential candidate ID (e.g., CAND-011)."""
+    max_num = _max_trailing_number(candidates_df["candidate_id"], default=0)
+    if applications_df is not None and not applications_df.empty:
+        max_num = max(max_num, _max_trailing_number(applications_df["candidate_id"], default=0))
+    return f"CAND-{max_num + 1:03d}"
+
+
+def next_application_id(applications_df: pd.DataFrame) -> str:
+    """Generate the next sequential application ID (e.g., APP-1013)."""
+    next_num = _max_trailing_number(applications_df["application_id"], default=1000) + 1
+    return f"APP-{next_num}"
+
+
+def next_role_id(vacancies_df: pd.DataFrame) -> str:
+    """Generate the next sequential vacancy role ID (e.g., JOB-010)."""
+    if "role_id" not in vacancies_df.columns:
+        return "JOB-001"
+    next_num = _max_trailing_number(vacancies_df["role_id"], default=0) + 1
+    return f"JOB-{next_num:03d}"
+
+
+def next_withdrawal_request_id(requests_df: pd.DataFrame) -> str:
+    """Generate the next sequential withdrawal request ID (e.g., WDR-001)."""
+    next_num = _max_trailing_number(requests_df["request_id"], default=0) + 1
+    return f"WDR-{next_num:03d}"
+
+
+def next_email_id(emails_df: pd.DataFrame) -> str:
+    """Generate the next sequential email log ID (e.g., MAIL-001)."""
+    next_num = _max_trailing_number(emails_df["email_id"], default=0) + 1
+    return f"MAIL-{next_num:03d}"
+
+
+# ---------------------------------------------------------------------------
+# CSV Persistence & Schema Migration Helpers
+# ---------------------------------------------------------------------------
+def _migrate_vacancies_schema() -> None:
+    """Backfill role_id and description onto existing vacancies.csv rows if missing."""
+    df = pd.read_csv(VACANCIES_PATH, dtype=str, keep_default_na=False)
+    changed = False
+    for col in VACANCIES_COLUMNS:
+        if col not in df.columns:
+            df[col] = ""
+            changed = True
+
+    used_max = _max_trailing_number(df["role_id"], default=0)
+    for idx in df.index:
+        if not df.at[idx, "role_id"].strip():
+            used_max += 1
+            df.at[idx, "role_id"] = f"JOB-{used_max:03d}"
+            changed = True
+        if not df.at[idx, "description"].strip():
+            df.at[idx, "description"] = _default_jd_for_role(df.at[idx, "role"])
+            changed = True
+
+    if changed:
+        df[VACANCIES_COLUMNS].to_csv(VACANCIES_PATH, index=False)
+
+
+def _migrate_columns(path: Path, columns: list[str]) -> None:
+    """Ensure any newly added columns exist in an existing CSV without altering rows."""
+    df = pd.read_csv(path, dtype=str, keep_default_na=False)
+    changed = False
+    for col in columns:
+        if col not in df.columns:
+            df[col] = ""
+            changed = True
+    if changed:
+        df[columns].to_csv(path, index=False)
+
+
+def _build_dummy_email(name: str, candidate_id: str, existing_emails: set[str]) -> str:
+    slug = re.sub(r"[^a-z0-9]+", ".", (name or "").strip().lower()).strip(".")
+    base = slug or candidate_id.strip().lower()
+    candidate_email = f"{base}@example.com"
+    if candidate_email in existing_emails:
+        candidate_email = f"{base}.{candidate_id.strip().lower()}@example.com"
+    existing_emails.add(candidate_email)
+    return candidate_email
+
+
+def _migrate_candidate_emails_and_accounts() -> None:
+    """Populate dummy emails in candidates.csv/applications.csv and backfill candidate_users.csv."""
+    cand_df = pd.read_csv(CANDIDATES_PATH, dtype=str, keep_default_na=False)
+    apps_df = pd.read_csv(APPLICATIONS_PATH, dtype=str, keep_default_na=False)
+    users_df = (
+        pd.read_csv(CANDIDATE_USERS_PATH, dtype=str, keep_default_na=False)
+        if CANDIDATE_USERS_PATH.exists()
+        else pd.DataFrame(columns=CANDIDATE_USERS_COLUMNS)
+    )
+    for col in CANDIDATE_USERS_COLUMNS:
+        if col not in users_df.columns:
+            users_df[col] = ""
+
+    existing_emails = {
+        e.strip().lower() for e in cand_df["email"].tolist() if str(e).strip()
+    }
+    cand_changed = False
+    email_by_cid: dict[str, str] = {}
+
+    for idx in cand_df.index:
+        cid = cand_df.at[idx, "candidate_id"].strip()
+        email_val = cand_df.at[idx, "email"].strip()
+        if not email_val:
+            email_val = _build_dummy_email(cand_df.at[idx, "name"], cid, existing_emails)
+            cand_df.at[idx, "email"] = email_val
+            cand_changed = True
+        email_by_cid[cid.lower()] = email_val
+
+    if cand_changed:
+        cand_df[CANDIDATES_COLUMNS].to_csv(CANDIDATES_PATH, index=False)
+
+    apps_changed = False
+    for idx in apps_df.index:
+        if not apps_df.at[idx, "email"].strip():
+            cid_low = apps_df.at[idx, "candidate_id"].strip().lower()
+            if cid_low in email_by_cid:
+                apps_df.at[idx, "email"] = email_by_cid[cid_low]
+                apps_changed = True
+    if apps_changed:
+        apps_df[APPLICATIONS_COLUMNS].to_csv(APPLICATIONS_PATH, index=False)
+
+    known_user_cids = {c.strip().lower() for c in users_df["candidate_id"].tolist() if str(c).strip()}
+    known_user_emails = {e.strip().lower() for e in users_df["email"].tolist() if str(e).strip()}
+    users_changed = False
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    default_demo_hash = hash_password("cand123")
+
+    for _, crow in cand_df.iterrows():
+        cid = crow["candidate_id"].strip()
+        cemail = crow["email"].strip()
+        cname = crow["name"].strip()
+        if cid.lower() not in known_user_cids and cemail.lower() not in known_user_emails and cemail:
+            users_df = pd.concat(
+                [
+                    users_df,
+                    pd.DataFrame(
+                        [
+                            {
+                                "candidate_id": cid,
+                                "email": cemail,
+                                "name": cname,
+                                "password_hash": default_demo_hash,
+                                "created_at": now_str,
+                            }
+                        ]
+                    ),
+                ],
+                ignore_index=True,
+            )
+            known_user_cids.add(cid.lower())
+            known_user_emails.add(cemail.lower())
+            users_changed = True
+
+    if users_changed or not CANDIDATE_USERS_PATH.exists():
+        users_df[CANDIDATE_USERS_COLUMNS].to_csv(CANDIDATE_USERS_PATH, index=False)
+
+
+def _sync_streamlit_secrets_to_env() -> None:
+    """Populate os.environ from Streamlit Secrets when deployed on Streamlit Community Cloud."""
+    try:
+        secrets_obj = st.secrets
+        for key, val in secrets_obj.items():
+            if isinstance(val, dict):
+                for sub_k, sub_v in val.items():
+                    if isinstance(sub_v, (str, int, float, bool)) and str(sub_k) not in os.environ:
+                        os.environ[str(sub_k)] = str(sub_v)
+            elif isinstance(val, (str, int, float, bool)) and str(key) not in os.environ:
+                os.environ[str(key)] = str(val)
+    except Exception:
+        # Running outside a Streamlit secrets context (e.g. CLI/local without secrets.toml)
+        pass
+
+
+def ensure_csv_files() -> None:
+    """Create any missing CSV files with exact headers and seed data, and migrate schemas."""
+    specs = [
+        (CANDIDATES_PATH, CANDIDATES_COLUMNS, SEED_CANDIDATES),
+        (VACANCIES_PATH, VACANCIES_COLUMNS, SEED_VACANCIES),
+        (APPLICATIONS_PATH, APPLICATIONS_COLUMNS, SEED_APPLICATIONS),
+        (CANDIDATE_USERS_PATH, CANDIDATE_USERS_COLUMNS, []),
+        (WITHDRAWAL_REQUESTS_PATH, WITHDRAWAL_REQUESTS_COLUMNS, []),
+        (EMAIL_LOGS_PATH, EMAIL_LOGS_COLUMNS, []),
+        (SLACK_ACTIVITY_PATH, SLACK_ACTIVITY_COLUMNS, []),
+        (SLACK_SESSIONS_PATH, SLACK_SESSIONS_COLUMNS, []),
+    ]
+    for path, columns, seed_rows in specs:
+        if not path.exists():
+            pd.DataFrame(seed_rows, columns=columns).to_csv(path, index=False)
+
+    if not ADMIN_USERS_PATH.exists():
+        seed_admin = [
+            {
+                "username": "admin",
+                "full_name": "HR Administrator",
+                "password_hash": hash_password("admin123"),
+                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+        ]
+        pd.DataFrame(seed_admin, columns=ADMIN_USERS_COLUMNS).to_csv(ADMIN_USERS_PATH, index=False)
+
+    _migrate_vacancies_schema()
+    _migrate_columns(CANDIDATES_PATH, CANDIDATES_COLUMNS)
+    _migrate_columns(APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+    _migrate_candidate_emails_and_accounts()
+
+
+def load_csv(path: Path, columns: list[str]) -> pd.DataFrame:
+    """Load a CSV preserving all columns as strings without NaN conversion."""
+    ensure_csv_files()
+    df = pd.read_csv(path, dtype=str, keep_default_na=False)
+    for col in columns:
+        if col not in df.columns:
+            df[col] = ""
+    return df[columns].copy()
+
+
+def save_csv(df: pd.DataFrame, path: Path, columns: list[str]) -> None:
+    """Persist DataFrame back to CSV with strict schema and index=False."""
+    df[columns].to_csv(path, index=False)
+
+
+def append_note(existing_notes: str, addition: str) -> str:
+    """Append a timestamped or plain note without overwriting existing history."""
+    base = (existing_notes or "").strip()
+    extra = (addition or "").strip()
+    if not extra:
+        return base
+    return f"{base} | {extra}" if base else extra
+
+
+# ---------------------------------------------------------------------------
+# CV Parsing, Job Description Matching & Email Dispatch
+# ---------------------------------------------------------------------------
+STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has", "have",
+    "in", "into", "is", "it", "its", "of", "on", "or", "our", "role", "such", "that",
+    "the", "their", "this", "to", "using", "we", "will", "with", "you", "your",
+    "overview", "responsibilities", "key", "required", "skills", "experience",
+    "ability", "strong", "work", "teams", "team", "build", "manage", "ensure",
+    "drive", "lead", "across", "all", "modern", "scalable", "high", "well",
+}
+
+
+def parse_cv_bytes(filename: str, raw_bytes: bytes) -> str:
+    """Extract plain text from an uploaded PDF, DOCX, or TXT/MD CV file."""
+    ext = Path(filename or "").suffix.lower()
+    if ext == ".pdf":
+        reader = pypdf.PdfReader(io.BytesIO(raw_bytes))
+        pages = [page.extract_text() or "" for page in reader.pages]
+        return "\n".join(pages).strip()
+    if ext == ".docx":
+        document = docx.Document(io.BytesIO(raw_bytes))
+        chunks = [p.text for p in document.paragraphs if p.text.strip()]
+        for table in document.tables:
+            for row in table.rows:
+                row_text = " ".join(cell.text.strip() for cell in row.cells if cell.text.strip())
+                if row_text:
+                    chunks.append(row_text)
+        return "\n".join(chunks).strip()
+    for encoding in ("utf-8", "latin-1"):
+        try:
+            return raw_bytes.decode(encoding).strip()
+        except UnicodeDecodeError:
+            continue
+    return raw_bytes.decode("utf-8", errors="replace").strip()
+
+
+def extract_jd_skills(jd_text: str, role_title: str = "") -> list[str]:
+    """Extract required skill phrases from a job description."""
+    skills: list[str] = []
+    for line in (jd_text or "").splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith(("required skills:", "skills:", "core skills:")):
+            payload = stripped.split(":", 1)[1]
+            for item in re.split(r"[,;|•]+", payload):
+                cleaned = item.strip()
+                if cleaned and cleaned.lower() not in {s.lower() for s in skills}:
+                    skills.append(cleaned)
+
+    if not skills:
+        tokens = re.findall(r"[a-zA-Z0-9+#./-]+", f"{role_title} {jd_text}".lower())
+        seen: set[str] = set()
+        for tok in tokens:
+            if len(tok) >= 2 and tok not in STOPWORDS and tok not in seen:
+                seen.add(tok)
+                skills.append(tok)
+            if len(skills) >= 12:
+                break
+    return skills
+
+
+def _phrase_in_text(phrase: str, normalized_text: str, text_tokens: set[str]) -> bool:
+    """Match a skill phrase against normalized CV text using boundary/token checks."""
+    clean_phrase = re.sub(r"\s+", " ", phrase.strip().lower())
+    if not clean_phrase:
+        return False
+    # Exact boundary match for short terms (e.g., sql, ai, ml, p&l) or multi-word phrases
+    pattern = r"(?<![a-z0-9])" + re.escape(clean_phrase) + r"(?![a-z0-9])"
+    if re.search(pattern, normalized_text):
+        return True
+    # Multi-word phrase fallback: match if all meaningful sub-words appear in CV
+    sub_words = [w for w in re.findall(r"[a-z0-9+#./-]+", clean_phrase) if w not in STOPWORDS]
+    if len(sub_words) >= 2 and all(w in text_tokens for w in sub_words):
+        return True
+    return False
+
+
+def score_cv_against_jd(cv_text: str, jd_text: str, role_title: str = "") -> dict:
+    """Compute a deterministic percentage match (0-100) between parsed CV and JD."""
+    normalized_cv = re.sub(r"\s+", " ", (cv_text or "").lower())
+    cv_tokens = set(re.findall(r"[a-z0-9+#./-]+", normalized_cv))
+
+    req_skills = extract_jd_skills(jd_text, role_title)
+    matched_skills: list[str] = []
+    missing_skills: list[str] = []
+
+    for skill in req_skills:
+        if _phrase_in_text(skill, normalized_cv, cv_tokens):
+            matched_skills.append(skill)
+        else:
+            missing_skills.append(skill)
+
+    skill_coverage = len(matched_skills) / max(len(req_skills), 1)
+
+    jd_keywords = {
+        tok
+        for tok in re.findall(r"[a-z0-9+#./-]+", (jd_text or "").lower())
+        if len(tok) >= 3 and tok not in STOPWORDS
+    }
+    if jd_keywords:
+        keyword_overlap = len(jd_keywords & cv_tokens) / len(jd_keywords)
+    else:
+        keyword_overlap = skill_coverage
+
+    raw_score = (0.75 * skill_coverage + 0.25 * min(1.0, keyword_overlap / 0.45)) * 100.0
+    match_pct = round(min(100.0, max(0.0, raw_score)), 1)
+
+    matched_str = ", ".join(matched_skills) if matched_skills else "None"
+    missing_str = ", ".join(missing_skills) if missing_skills else "None"
+    details = f"Matched ({len(matched_skills)}/{len(req_skills)}): {matched_str} | Missing: {missing_str}"
+    return {
+        "match_pct": match_pct,
+        "matched_terms": matched_skills,
+        "missing_terms": missing_skills,
+        "details": details,
+    }
+
+
+def send_applicant_email(
+    application_id: str,
+    candidate_id: str,
+    candidate_name: str,
+    to_email: str,
+    role_id: str,
+    role_title: str,
+    match_pct: float,
+    outcome_status: str,
+    interview_slot: str = "",
+    missing_terms: list[str] | None = None,
+    generated_password: str = "",
+) -> dict:
+    """Dispatch an applicant decision email via SMTP if configured, and always log to email_logs.csv."""
+    load_dotenv()
+    creds_block = ""
+    if generated_password:
+        creds_block = (
+            "\nCandidate Portal & Slack (#recruitment-desk) Login Credentials:\n"
+            f"- Candidate ID: {candidate_id}\n"
+            f"- Login Email: {to_email}\n"
+            f"- Password: {generated_password}\n"
+            f"(In Slack #recruitment-desk, type: login {to_email} {generated_password})\n"
+        )
+
+    if outcome_status == "cv_pending":
+        subject = f"[{role_id}] Application Received — Please Upload Your CV for {role_title} ({application_id})"
+        body = (
+            f"Dear {candidate_name},\n\n"
+            f"Thank you for submitting your application ({application_id}) for {role_title} ({role_id}).\n"
+            "You submitted your application without attaching a CV.\n\n"
+            "Action Required: Please sign in to the Candidate Portal (Track / Modify Application → Upload CV) "
+            "and upload your CV (PDF, DOCX, or TXT) so our system can evaluate your fit against the job description.\n"
+            f"{creds_block}\n"
+            "Best regards,\nRecruitment Desk"
+        )
+    elif outcome_status == "shortlisted":
+        subject = f"[{role_id}] Shortlisted for {role_title} ({application_id})"
+        body = (
+            f"Dear {candidate_name},\n\n"
+            f"Thank you for applying for {role_title} ({role_id}).\n"
+            f"Your CV achieved a {match_pct:.1f}% match with our job description (threshold: > 75%), "
+            f"and your application ({application_id}) has been shortlisted.\n\n"
+            f"Provisional / Scheduled Interview Slot: {interview_slot}\n"
+            f"{creds_block}\n"
+            "Our HR team will confirm any final details shortly.\n\n"
+            "Best regards,\nRecruitment Desk"
+        )
+    else:
+        missing_note = ", ".join(missing_terms[:5]) if missing_terms else "core role requirements"
+        subject = f"[{role_id}] Application Update for {role_title} ({application_id})"
+        body = (
+            f"Dear {candidate_name},\n\n"
+            f"Thank you for applying for {role_title} ({role_id}).\n"
+            f"After reviewing your CV against our job description, your match score was {match_pct:.1f}% "
+            f"(minimum required for shortlisting is > 75%). As a result, your application ({application_id}) "
+            "was not shortlisted at this stage.\n\n"
+            f"Key areas for future applications: {missing_note}.\n"
+            f"{creds_block}\n"
+            "We appreciate your interest and wish you success.\n\n"
+            "Best regards,\nRecruitment Desk"
+        )
+
+    smtp_host = os.getenv("SMTP_HOST", "").strip()
+    smtp_port = int(os.getenv("SMTP_PORT", "587").strip() or "587")
+    smtp_user = os.getenv("SMTP_USER", "").strip()
+    smtp_password = os.getenv("SMTP_PASSWORD", "").strip()
+    smtp_from = os.getenv("SMTP_FROM", smtp_user).strip()
+
+    delivery_status = "logged_local (SMTP not configured)"
+    if smtp_host and smtp_user and smtp_password:
+        try:
+            msg = EmailMessage()
+            msg["Subject"] = subject
+            msg["From"] = smtp_from or smtp_user
+            msg["To"] = to_email
+            msg.set_content(body)
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as server:
+                server.starttls()
+                server.login(smtp_user, smtp_password)
+                server.send_message(msg)
+            delivery_status = "sent_smtp"
+        except Exception as exc:
+            delivery_status = f"smtp_error_logged ({exc})"
+
+    emails_df = load_csv(EMAIL_LOGS_PATH, EMAIL_LOGS_COLUMNS)
+    email_id = next_email_id(emails_df)
+    sent_at = datetime.now().isoformat(timespec="seconds")
+    record = {
+        "email_id": email_id,
+        "application_id": application_id,
+        "candidate_id": candidate_id,
+        "to_email": to_email,
+        "subject": subject,
+        "body": body,
+        "delivery_status": delivery_status,
+        "sent_at": sent_at,
+    }
+    emails_df = pd.concat([emails_df, pd.DataFrame([record])], ignore_index=True)
+    save_csv(emails_df, EMAIL_LOGS_PATH, EMAIL_LOGS_COLUMNS)
+    return record
+
+
+# ---------------------------------------------------------------------------
+# Date-Aware Vacancy Evaluation Engine
+# ---------------------------------------------------------------------------
+def get_eval_today() -> pd.Timestamp:
+    """Return today's local date normalized to midnight 00:00:00."""
+    now = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    return pd.Timestamp(now)
+
+
+def evaluate_vacancies(vacancies_df: pd.DataFrame, today: pd.Timestamp | None = None) -> pd.DataFrame:
+    """Compute computed_status and human-readable reason for each vacancy row."""
+    eval_date = today if today is not None else get_eval_today()
+    current_year = eval_date.year
+
+    evaluated = vacancies_df.copy()
+    computed_statuses: list[str] = []
+    reasons: list[str] = []
+
+    for _, row in evaluated.iterrows():
+        raw_status = str(row["status"]).strip()
+        closes_text = str(row["closes"]).strip()
+        parsed_date = (
+            pd.to_datetime(f"{closes_text} {current_year}", errors="coerce")
+            if closes_text
+            else pd.NaT
+        )
+
+        if raw_status.lower() == "open":
+            if pd.notna(parsed_date) and parsed_date < eval_date:
+                computed_statuses.append("closed")
+                reasons.append(f"Deadline {closes_text} passed")
+            elif pd.notna(parsed_date):
+                computed_statuses.append("open")
+                reasons.append(f"Open until {closes_text}")
+            else:
+                computed_statuses.append("open")
+                reasons.append(f"Open ({closes_text})" if closes_text else "Open (no deadline specified)")
+        else:
+            computed_statuses.append("closed")
+            status_label = raw_status.lower() if raw_status else "closed"
+            if closes_text:
+                reasons.append(f"Marked {status_label} ({closes_text})")
+            else:
+                reasons.append(f"Marked {status_label}")
+
+    evaluated["role_id_clean"] = evaluated["role_id"].astype(str).str.strip()
+    evaluated["role_clean"] = evaluated["role"].astype(str).str.strip()
+    evaluated["status_clean"] = evaluated["status"].astype(str).str.strip()
+    evaluated["closes_clean"] = evaluated["closes"].astype(str).str.strip()
+    evaluated["description_clean"] = evaluated["description"].astype(str).str.strip()
+    evaluated["computed_status"] = computed_statuses
+    evaluated["reason"] = reasons
+    return evaluated
+
+
+def get_open_roles(eval_vacancies_df: pd.DataFrame) -> list[str]:
+    """Return list of role names whose computed_status is 'open'."""
+    mask = eval_vacancies_df["computed_status"] == "open"
+    return eval_vacancies_df.loc[mask, "role_clean"].tolist()
+
+
+def is_role_open(role_name: str, eval_vacancies_df: pd.DataFrame) -> bool:
+    """Globally verify whether a role is currently open for applications/switches."""
+    target = (role_name or "").strip().lower()
+    if not target:
+        return False
+    matches = eval_vacancies_df[eval_vacancies_df["role_clean"].str.lower() == target]
+    if matches.empty:
+        return False
+    return bool((matches["computed_status"] == "open").all())
+
+
+# ---------------------------------------------------------------------------
+# Pipeline & Interview Slot Helpers
+# ---------------------------------------------------------------------------
+def get_allowed_next_statuses(current_status: str) -> list[str]:
+    """Return allowed status options for the hiring pipeline state machine."""
+    curr = (current_status or "").strip().lower()
+    if curr in ALLOWED_STATUS_TRANSITIONS:
+        return ALLOWED_STATUS_TRANSITIONS[curr]
+    return [curr] if curr else ["submitted"]
+
+
+def is_valid_status_transition(current_status: str, target_status: str) -> bool:
+    """Check whether moving from current_status to target_status follows the pipeline."""
+    curr = (current_status or "").strip().lower()
+    nxt = (target_status or "").strip().lower()
+    return nxt in get_allowed_next_statuses(curr)
+
+
+def parse_interview_slot(raw_value: str, fallback_date: pd.Timestamp) -> tuple[datetime.date, str]:
+    """Parse 'YYYY-MM-DD HH:MM' or 'YYYY-MM-DD' into (date, time_slot_str)."""
+    text = (raw_value or "").strip()
+    if text:
+        for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d"):
+            try:
+                dt = datetime.strptime(text, fmt)
+                slot_time = dt.strftime("%H:%M") if fmt == "%Y-%m-%d %H:%M" else INTERVIEW_TIME_SLOTS[0]
+                if slot_time not in INTERVIEW_TIME_SLOTS:
+                    slot_time = INTERVIEW_TIME_SLOTS[0]
+                return dt.date(), slot_time
+            except ValueError:
+                continue
+    return fallback_date.date(), INTERVIEW_TIME_SLOTS[0]
+
+
+def normalize_slot_string(raw_value: str) -> str:
+    """Normalize an interview_date string to 'YYYY-MM-DD HH:MM' when time is present."""
+    text = (raw_value or "").strip()
+    if not text:
+        return ""
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            dt = datetime.strptime(text, fmt)
+            return dt.strftime("%Y-%m-%d %H:%M") if fmt == "%Y-%m-%d %H:%M" else dt.strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return text
+
+
+def get_booked_slots_for_date(
+    apps_df: pd.DataFrame,
+    date_str: str,
+    exclude_app_id: str | None = None,
+) -> list[dict]:
+    """Return scheduled/shortlisted interview entries on a given YYYY-MM-DD date."""
+    booked: list[dict] = []
+    for _, row in apps_df.iterrows():
+        app_id = row["application_id"].strip()
+        if exclude_app_id and app_id == exclude_app_id:
+            continue
+        if row["status"].strip().lower() not in SLOT_HOLDING_STATUSES:
+            continue
+        slot_val = normalize_slot_string(row["interview_date"])
+        if slot_val.startswith(date_str):
+            time_part = slot_val.split(" ", 1)[1] if " " in slot_val else "(time unspecified)"
+            booked.append(
+                {
+                    "application_id": app_id,
+                    "candidate_name": row["candidate_name"].strip(),
+                    "slot": slot_val,
+                    "time": time_part,
+                }
+            )
+    return booked
+
+
+def find_slot_conflict(
+    apps_df: pd.DataFrame,
+    target_slot: str,
+    exclude_app_id: str | None = None,
+) -> dict | None:
+    """Return conflicting application info if target_slot (YYYY-MM-DD HH:MM) is already booked."""
+    normalized_target = normalize_slot_string(target_slot)
+    if not normalized_target:
+        return None
+    for _, row in apps_df.iterrows():
+        app_id = row["application_id"].strip()
+        if exclude_app_id and app_id == exclude_app_id:
+            continue
+        if row["status"].strip().lower() not in SLOT_HOLDING_STATUSES:
+            continue
+        existing = normalize_slot_string(row["interview_date"])
+        if existing == normalized_target:
+            return {
+                "application_id": app_id,
+                "candidate_id": row["candidate_id"].strip(),
+                "candidate_name": row["candidate_name"].strip(),
+                "slot": existing,
+            }
+    return None
+
+
+def find_next_available_slot(
+    apps_df: pd.DataFrame,
+    start_date: datetime.date,
+    exclude_app_id: str | None = None,
+    horizon_days: int = 30,
+) -> str:
+    """Find the earliest non-overbooked YYYY-MM-DD HH:MM interview slot."""
+    for offset in range(horizon_days):
+        candidate_day = (start_date + timedelta(days=offset)).strftime("%Y-%m-%d")
+        for time_slot in INTERVIEW_TIME_SLOTS:
+            slot_str = f"{candidate_day} {time_slot}"
+            if find_slot_conflict(apps_df, slot_str, exclude_app_id=exclude_app_id) is None:
+                return slot_str
+    return f"{start_date.strftime('%Y-%m-%d')} {INTERVIEW_TIME_SLOTS[0]}"
+
+
+# ---------------------------------------------------------------------------
+# Withdrawal Request Helpers (Admin-Only Approval)
+# ---------------------------------------------------------------------------
+def submit_withdrawal_request(candidate_id: str, reason: str, application_id: str | None = None) -> dict:
+    """Create a pending withdrawal request in withdrawal_requests.csv awaiting admin approval."""
+    target_cid = (candidate_id or "").strip().lower()
+    clean_reason = (reason or "").strip() or "Not provided"
+    today_str = get_eval_today().strftime("%Y-%m-%d")
+    now_str = datetime.now().isoformat(timespec="seconds")
+
+    apps_df = load_csv(APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+    requests_df = load_csv(WITHDRAWAL_REQUESTS_PATH, WITHDRAWAL_REQUESTS_COLUMNS)
+
+    if application_id:
+        matches = apps_df[apps_df["application_id"].str.strip().str.lower() == application_id.strip().lower()]
+    else:
+        matches = apps_df[apps_df["candidate_id"].str.strip().str.lower() == target_cid]
+
+    if matches.empty:
+        return {"error": f"No application found for {application_id or candidate_id}"}
+
+    eligible = matches[~matches["status"].str.strip().str.lower().isin(TERMINAL_STATUSES)]
+    if eligible.empty:
+        return {
+            "status": "not_eligible",
+            "message": "No active applications found (matching applications are already hired, rejected, or withdrawn).",
+        }
+
+    pending_app_ids = set(
+        requests_df.loc[
+            requests_df["approval_status"].str.strip().str.lower() == "pending", "application_id"
+        ]
+        .str.strip()
+        .str.lower()
+    )
+
+    created_requests: list[dict] = []
+    already_pending: list[str] = []
+
+    for _, row in eligible.iterrows():
+        aid = row["application_id"].strip()
+        if aid.lower() in pending_app_ids:
+            already_pending.append(aid)
+            continue
+
+        req_id = next_withdrawal_request_id(requests_df)
+        new_req = {
+            "request_id": req_id,
+            "application_id": aid,
+            "candidate_id": row["candidate_id"].strip(),
+            "candidate_name": row["candidate_name"].strip(),
+            "role_applied": row["role_applied"].strip(),
+            "reason": clean_reason,
+            "requested_at": now_str,
+            "approval_status": "pending",
+            "reviewed_by": "",
+            "reviewed_at": "",
+        }
+        requests_df = pd.concat([requests_df, pd.DataFrame([new_req])], ignore_index=True)
+        created_requests.append(new_req)
+
+        app_idx = apps_df.index[apps_df["application_id"].str.strip() == aid][0]
+        apps_df.at[app_idx, "notes"] = append_note(
+            apps_df.at[app_idx, "notes"],
+            f"[{today_str}] Withdrawal requested ({req_id}, pending admin approval): {clean_reason}",
+        )
+
+    if created_requests:
+        save_csv(requests_df, WITHDRAWAL_REQUESTS_PATH, WITHDRAWAL_REQUESTS_COLUMNS)
+        save_csv(apps_df, APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+
+    return {
+        "status": "pending_admin_approval",
+        "created_requests": created_requests,
+        "already_pending": already_pending,
+        "message": "Withdrawal request submitted. An admin user must approve it in the Admin Dashboard.",
+    }
+
+
+def review_withdrawal_request(request_id: str, approve: bool, admin_username: str) -> tuple[bool, str]:
+    """Approve or reject a pending withdrawal request (admin users only)."""
+    if not admin_username:
+        return False, "Admin authentication is required."
+
+    requests_df = load_csv(WITHDRAWAL_REQUESTS_PATH, WITHDRAWAL_REQUESTS_COLUMNS)
+    req_mask = requests_df["request_id"].str.strip() == request_id.strip()
+    if not req_mask.any():
+        return False, f"Withdrawal request {request_id} not found."
+
+    req_idx = requests_df.index[req_mask][0]
+    if requests_df.at[req_idx, "approval_status"].strip().lower() != "pending":
+        return False, f"Withdrawal request {request_id} has already been reviewed."
+
+    aid = requests_df.at[req_idx, "application_id"].strip()
+    reason = requests_df.at[req_idx, "reason"].strip()
+    now_str = datetime.now().isoformat(timespec="seconds")
+    today_str = get_eval_today().strftime("%Y-%m-%d")
+
+    apps_df = load_csv(APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+    app_mask = apps_df["application_id"].str.strip() == aid
+    if not app_mask.any():
+        return False, f"Application {aid} not found."
+
+    app_idx = apps_df.index[app_mask][0]
+
+    if approve:
+        apps_df.at[app_idx, "status"] = "withdrawn"
+        apps_df.at[app_idx, "notes"] = append_note(
+            apps_df.at[app_idx, "notes"],
+            f"[{today_str}] Withdrawal approved by {admin_username}: {reason}",
+        )
+        save_csv(apps_df, APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+
+        requests_df.at[req_idx, "approval_status"] = "approved"
+        requests_df.at[req_idx, "reviewed_by"] = admin_username
+        requests_df.at[req_idx, "reviewed_at"] = now_str
+        save_csv(requests_df, WITHDRAWAL_REQUESTS_PATH, WITHDRAWAL_REQUESTS_COLUMNS)
+
+        write_header = not WITHDRAWALS_PATH.exists() or WITHDRAWALS_PATH.stat().st_size == 0
+        w_fields = ["application_id", "candidate_id", "candidate_name", "role_applied", "reason", "time"]
+        with WITHDRAWALS_PATH.open(mode="a", encoding="utf-8", newline="") as file:
+            writer = csv.DictWriter(file, fieldnames=w_fields)
+            if write_header:
+                writer.writeheader()
+            writer.writerow(
+                {
+                    "application_id": aid,
+                    "candidate_id": apps_df.at[app_idx, "candidate_id"].strip(),
+                    "candidate_name": apps_df.at[app_idx, "candidate_name"].strip(),
+                    "role_applied": apps_df.at[app_idx, "role_applied"].strip(),
+                    "reason": reason,
+                    "time": now_str,
+                }
+            )
+        _notify_hr_slack_if_configured(
+            f":white_check_mark: Withdrawal request *{request_id}* for `{aid}` "
+            f"approved by `{admin_username}`."
+        )
+        return True, f"Approved withdrawal request **{request_id}** for **{aid}**."
+
+    apps_df.at[app_idx, "notes"] = append_note(
+        apps_df.at[app_idx, "notes"],
+        f"[{today_str}] Withdrawal request {request_id} rejected by {admin_username}.",
+    )
+    save_csv(apps_df, APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+
+    requests_df.at[req_idx, "approval_status"] = "rejected"
+    requests_df.at[req_idx, "reviewed_by"] = admin_username
+    requests_df.at[req_idx, "reviewed_at"] = now_str
+    save_csv(requests_df, WITHDRAWAL_REQUESTS_PATH, WITHDRAWAL_REQUESTS_COLUMNS)
+    _notify_hr_slack_if_configured(
+        f":x: Withdrawal request *{request_id}* for `{aid}` rejected by `{admin_username}`."
+    )
+    return True, f"Rejected withdrawal request **{request_id}**; **{aid}** remains `{apps_df.at[app_idx, 'status']}`."
+
+
+# ---------------------------------------------------------------------------
+# Candidate Portal AI Assistant (Connected to mcp_server.py via MCP Client)
+# ---------------------------------------------------------------------------
+
+
+def run_candidate_agent_turn(
+    user_message: str,
+    eval_today: pd.Timestamp,
+    authenticated_candidate_id: str,
+) -> tuple[str, list[dict]]:
+    """Run up to 5 Gemini tool-calling turns scoped to authenticated_candidate_id via MCP."""
+    history = list(st.session_state.get("chat_gemini_history", []))
+    pending_state = st.session_state.setdefault("chat_pending_state", {})
+    reply_text, tool_logs, updated_history = mcp_client_bridge.run_mcp_gemini_turn(
+        user_message=user_message,
+        history=history,
+        eval_date_str=eval_today.strftime("%Y-%m-%d"),
+        authenticated_candidate_id=authenticated_candidate_id,
+        pending_state=pending_state,
+    )
+    st.session_state["chat_gemini_history"] = mcp_client_bridge._sanitized_history_tail(
+        updated_history, max_items=16
+    )
+    return reply_text, tool_logs
+
+
+# ---------------------------------------------------------------------------
+# Slack Socket Mode Process & Notification Helpers
+# ---------------------------------------------------------------------------
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == STILL_ACTIVE
+            return True
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def get_slack_bot_status() -> tuple[bool, int | None]:
+    """Return (is_running, pid) for the local Slack Socket Mode worker."""
+    if not SLACK_PID_FILE.exists():
+        return False, None
+    try:
+        pid = int(SLACK_PID_FILE.read_text(encoding="utf-8").strip())
+    except Exception:
+        return False, None
+    if _pid_is_alive(pid):
+        return True, pid
+    try:
+        SLACK_PID_FILE.unlink()
+    except OSError:
+        pass
+    return False, None
+
+
+def start_slack_socket_bot() -> tuple[bool, str]:
+    """Start slack_bot.py in Socket Mode if Slack tokens are configured."""
+    running, pid = get_slack_bot_status()
+    if running:
+        return True, f"Slack Socket Mode bot is already running (PID {pid})."
+
+    load_dotenv(BASE_DIR / ".env")
+    if not os.getenv("SLACK_BOT_TOKEN", "").strip() or not os.getenv("SLACK_APP_TOKEN", "").strip():
+        return (
+            False,
+            "Cannot start Socket Mode: `SLACK_BOT_TOKEN` and `SLACK_APP_TOKEN` must be set in `.env`.",
+        )
+
+    creationflags = (
+        (subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS)
+        if os.name == "nt"
+        else 0
+    )
+    proc = subprocess.Popen(
+        [sys.executable, str(SLACK_BOT_PATH)],
+        cwd=str(BASE_DIR),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=creationflags,
+    )
+    SLACK_PID_FILE.write_text(str(proc.pid), encoding="utf-8")
+    return True, f"Started Slack Socket Mode bot (PID {proc.pid})."
+
+
+def stop_slack_socket_bot() -> tuple[bool, str]:
+    """Stop the running Slack Socket Mode worker process."""
+    running, pid = get_slack_bot_status()
+    if not running or pid is None:
+        return True, "Slack Socket Mode bot is already stopped."
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        else:
+            os.kill(pid, 15)
+    except Exception as exc:
+        return False, f"Failed to stop Slack Socket Mode bot (PID {pid}): {exc}"
+    if SLACK_PID_FILE.exists():
+        try:
+            SLACK_PID_FILE.unlink()
+        except OSError:
+            pass
+    return True, f"Stopped Slack Socket Mode bot (PID {pid})."
+
+
+def _notify_hr_slack_if_configured(text: str) -> None:
+    """Best-effort Slack HR channel alert via mcp_server.py."""
+    load_dotenv(BASE_DIR / ".env")
+    bot_token = os.getenv("SLACK_BOT_TOKEN", "").strip()
+    hr_channel = os.getenv("SLACK_HR_CHANNEL_ID", "").strip()
+    if not bot_token or not hr_channel:
+        return
+    try:
+        mcp_client_bridge.call_mcp_tool("post_slack_message", {"channel": hr_channel, "text": text})
+    except Exception:
+        pass
+
+
+def get_recruitment_desk_channel_id() -> str:
+    """Resolve the #recruitment-desk channel ID from .env or Slack conversations.list."""
+    load_dotenv(BASE_DIR / ".env")
+    env_cid = os.getenv("SLACK_CHANNEL_ID", "").strip()
+    if env_cid:
+        return env_cid
+    bot_token = os.getenv("SLACK_BOT_TOKEN", "").strip()
+    if not bot_token:
+        return ""
+    target_name = os.getenv("SLACK_CHANNEL_NAME", "recruitment-desk").strip().lstrip("#").lower()
+    try:
+        from slack_sdk import WebClient
+
+        client = WebClient(token=bot_token)
+        resp = client.conversations_list(types="public_channel,private_channel", limit=200)
+        for ch in resp.get("channels", []):
+            if (ch.get("name") or "").strip().lower() == target_name:
+                return ch.get("id", "")
+    except Exception:
+        pass
+    return ""
+
+
+def invite_candidate_to_recruitment_desk(email: str, candidate_id: str) -> dict:
+    """Look up an applied candidate by email in Slack and invite them to #recruitment-desk."""
+    load_dotenv(BASE_DIR / ".env")
+    bot_token = os.getenv("SLACK_BOT_TOKEN", "").strip()
+    if not bot_token:
+        return {"email": email, "candidate_id": candidate_id, "status": "skipped (no SLACK_BOT_TOKEN)"}
+
+    channel_id = get_recruitment_desk_channel_id()
+    if not channel_id:
+        return {"email": email, "candidate_id": candidate_id, "status": "skipped (#recruitment-desk not found)"}
+
+    try:
+        from slack_sdk import WebClient
+        from slack_sdk.errors import SlackApiError
+
+        client = WebClient(token=bot_token)
+        try:
+            lookup = client.users_lookupByEmail(email=email.strip())
+            slack_uid = lookup.get("user", {}).get("id", "")
+        except SlackApiError as exc:
+            err_code = str(exc.response.get("error", exc))
+            return {"email": email, "candidate_id": candidate_id, "status": f"lookup_skipped ({err_code})"}
+
+        if not slack_uid:
+            return {"email": email, "candidate_id": candidate_id, "status": "no_matching_slack_user"}
+
+        try:
+            client.conversations_invite(channel=channel_id, users=slack_uid)
+            return {
+                "email": email,
+                "candidate_id": candidate_id,
+                "slack_user_id": slack_uid,
+                "status": "invited",
+            }
+        except SlackApiError as exc:
+            err_code = str(exc.response.get("error", exc))
+            if err_code == "already_in_channel":
+                return {
+                    "email": email,
+                    "candidate_id": candidate_id,
+                    "slack_user_id": slack_uid,
+                    "status": "already_in_channel",
+                }
+            return {
+                "email": email,
+                "candidate_id": candidate_id,
+                "slack_user_id": slack_uid,
+                "status": f"invite_error ({err_code})",
+            }
+    except Exception as exc:
+        return {"email": email, "candidate_id": candidate_id, "status": f"error ({exc})"}
+
+
+def sync_applied_candidates_to_recruitment_desk() -> list[dict]:
+    """Invite all candidates who have applied in applications.csv into #recruitment-desk."""
+    apps_df = load_csv(APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+    cands_df = load_csv(CANDIDATES_PATH, CANDIDATES_COLUMNS)
+    applied_cids = {c.strip().lower() for c in apps_df["candidate_id"].tolist() if c.strip()}
+    email_map: dict[str, str] = {}
+    for _, crow in cands_df.iterrows():
+        cid = crow["candidate_id"].strip()
+        if cid.lower() in applied_cids and crow["email"].strip():
+            email_map[cid] = crow["email"].strip()
+    for _, arow in apps_df.iterrows():
+        cid = arow["candidate_id"].strip()
+        if cid not in email_map and arow["email"].strip():
+            email_map[cid] = arow["email"].strip()
+
+    results = []
+    for cid, em in email_map.items():
+        results.append(invite_candidate_to_recruitment_desk(em, cid))
+    return results
+
+
+def load_candidate_slack_history(candidate_id: str) -> list[dict]:
+    """Read Slack messages & bot replies belonging to the authenticated candidate_id."""
+    if not SLACK_ACTIVITY_PATH.exists() or SLACK_ACTIVITY_PATH.stat().st_size == 0:
+        return []
+    df = pd.read_csv(SLACK_ACTIVITY_PATH, dtype=str, keep_default_na=False)
+    for col in SLACK_ACTIVITY_COLUMNS:
+        if col not in df.columns:
+            df[col] = ""
+    cid_low = (candidate_id or "").strip().lower()
+    if not cid_low:
+        return []
+    own = df[df["candidate_id"].str.strip().str.lower() == cid_low].copy()
+    return own.to_dict(orient="records")
+
+
+def _lookup_slack_user_id_for_candidate(candidate_id: str, email: str) -> str:
+    """Resolve Slack user ID from slack_sessions.csv or Slack email lookup."""
+    if SLACK_SESSIONS_PATH.exists() and SLACK_SESSIONS_PATH.stat().st_size > 0:
+        sess_df = load_csv(SLACK_SESSIONS_PATH, SLACK_SESSIONS_COLUMNS)
+        hit = sess_df[sess_df["candidate_id"].str.strip().str.lower() == candidate_id.strip().lower()]
+        if not hit.empty and hit.iloc[0]["slack_user_id"].strip():
+            return hit.iloc[0]["slack_user_id"].strip()
+
+    load_dotenv(BASE_DIR / ".env")
+    bot_token = os.getenv("SLACK_BOT_TOKEN", "").strip()
+    if bot_token and (email or "").strip():
+        try:
+            from slack_sdk import WebClient
+
+            client = WebClient(token=bot_token)
+            lookup = client.users_lookupByEmail(email=email.strip())
+            return (lookup.get("user", {}) or {}).get("id", "")
+        except Exception:
+            pass
+    return ""
+
+
+def _append_portal_chat_assistant_message(
+    candidate_user: dict,
+    text: str,
+    tools: list[dict] | None = None,
+) -> None:
+    """Append a completion message to the Portal Chat Bot transcript so it is visible in Chat with Assistant."""
+    my_cid = candidate_user["candidate_id"]
+    my_name = candidate_user["name"]
+    if "chat_messages" not in st.session_state:
+        st.session_state["chat_messages"] = [
+            {
+                "role": "assistant",
+                "text": (
+                    f"Hi **{my_name}** (`{my_cid}`)! I'm your **Recruitment Desk Assistant**. I can help you:\n"
+                    "- View **your** profile & applications (`get_candidate`)\n"
+                    "- Check open roles, Role IDs, and Job Descriptions (`list_open_vacancies`, `check_vacancy`)\n"
+                    "- Add a new skill to **your** profile & application (`update_skill`)\n"
+                    "- Reschedule **your** shortlisted/scheduled interview (`reschedule_interview`)\n"
+                    "- Submit a withdrawal request for **your** application (`withdraw_application`)"
+                ),
+                "tools": [],
+            }
+        ]
+    st.session_state["chat_messages"].append(
+        {"role": "assistant", "text": text, "tools": tools or []}
+    )
+
+
+def notify_candidate_task_completion(
+    candidate_user: dict,
+    completion_message: str,
+    tool_names: list[str] | None = None,
+    source: str = "chatbot",
+) -> None:
+    """Ensure a confirmed task completion message is delivered to BOTH Slack #recruitment-desk and Chat Bot."""
+    my_cid = (candidate_user.get("candidate_id") or "").strip()
+    my_name = (candidate_user.get("name") or "").strip()
+    my_email = (candidate_user.get("email") or "").strip()
+    clean_msg = (completion_message or "").strip()
+    if not clean_msg or not my_cid:
+        return
+    if "task completed" not in clean_msg.lower():
+        clean_msg = f"Task Completed: {clean_msg}"
+
+    if source == "portal_form":
+        _append_portal_chat_assistant_message(candidate_user, clean_msg)
+
+    slack_uid = _lookup_slack_user_id_for_candidate(my_cid, my_email)
+    mention_tag = f"<@{slack_uid}> " if slack_uid else ""
+    channel_id = get_recruitment_desk_channel_id()
+    slack_text = f"{mention_tag}*{my_name}* (`{my_cid}`) — {clean_msg}"
+
+    if channel_id:
+        try:
+            mcp_client_bridge.call_mcp_tool(
+                "post_slack_message",
+                {"channel": channel_id, "text": slack_text},
+            )
+        except Exception:
+            pass
+
+    try:
+        if SLACK_ACTIVITY_PATH.exists() and SLACK_ACTIVITY_PATH.stat().st_size > 0:
+            existing_df = pd.read_csv(SLACK_ACTIVITY_PATH, dtype=str, keep_default_na=False)
+            if "candidate_id" not in existing_df.columns:
+                existing_df["candidate_id"] = ""
+                existing_df[SLACK_ACTIVITY_COLUMNS].to_csv(SLACK_ACTIVITY_PATH, index=False)
+        write_header = not SLACK_ACTIVITY_PATH.exists() or SLACK_ACTIVITY_PATH.stat().st_size == 0
+        with SLACK_ACTIVITY_PATH.open(mode="a", encoding="utf-8", newline="") as file:
+            writer = csv.DictWriter(file, fieldnames=SLACK_ACTIVITY_COLUMNS)
+            if write_header:
+                writer.writeheader()
+            writer.writerow(
+                {
+                    "timestamp": datetime.now().isoformat(timespec="seconds"),
+                    "event_type": f"{source}_completion",
+                    "channel": channel_id or "#recruitment-desk",
+                    "user_id": slack_uid or my_cid,
+                    "candidate_id": my_cid,
+                    "user_message": f"[{source}] confirmed action",
+                    "bot_reply": clean_msg,
+                    "tools_used": ", ".join(tool_names) if tool_names else "portal_action",
+                }
+            )
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Flash Messaging Helper
+# ---------------------------------------------------------------------------
+def show_flash(key: str) -> None:
+    """Display and clear a one-time status message stored across st.rerun()."""
+    payload = st.session_state.pop(key, None)
+    if not payload:
+        return
+    level, message = payload
+    if level == "success":
+        st.success(message)
+    elif level == "warning":
+        st.warning(message)
+    elif level == "error":
+        st.error(message)
+    else:
+        st.info(message)
+
+
+# ---------------------------------------------------------------------------
+# View 1: Candidate Portal
+# ---------------------------------------------------------------------------
+def _render_open_vacancies_tab(eval_vacancies_df: pd.DataFrame) -> None:
+    """Render Tab 1: Clickable open vacancies expanding a detailed Job Description tab."""
+    open_df = eval_vacancies_df[eval_vacancies_df["computed_status"] == "open"].copy()
+    closed_df = eval_vacancies_df[eval_vacancies_df["computed_status"] == "closed"].copy()
+
+    st.subheader("Currently Open Positions")
+    st.caption("Click any role below to expand its detailed job description and required skills.")
+
+    if open_df.empty:
+        st.info("There are no open roles available at the moment.")
+    else:
+        for _, row in open_df.iterrows():
+            rid = row["role_id_clean"]
+            rtitle = row["role_clean"]
+            closes = row["closes_clean"]
+            reason = row["reason"]
+            with st.container(border=True):
+                c1, c2, c3 = st.columns([3, 2, 1.5])
+                with c1:
+                    st.markdown(f"**`{rid}` — {rtitle}**")
+                    st.caption(reason)
+                with c2:
+                    st.write(f"Closes: **{closes}**")
+                with c3:
+                    if st.button("View Job Details", key=f"open_jd_{rid}", width="stretch"):
+                        st.session_state["selected_open_role_id"] = rid
+
+        selected_rid = st.session_state.get("selected_open_role_id")
+        if selected_rid:
+            sel_match = open_df[open_df["role_id_clean"] == selected_rid]
+            if not sel_match.empty:
+                sel = sel_match.iloc[0]
+                st.divider()
+                with st.expander(
+                    f"📄 {sel['role_id_clean']} — {sel['role_clean']} (Detailed Job Description)",
+                    expanded=True,
+                ):
+                    jd_tab_overview, jd_tab_skills = st.tabs(
+                        ["Detailed Job Description", "Required Skills & Screening Threshold"]
+                    )
+                    with jd_tab_overview:
+                        st.markdown(f"**Role ID:** `{sel['role_id_clean']}`  |  **Closes:** {sel['closes_clean']}")
+                        for line in sel["description_clean"].splitlines():
+                            st.write(line)
+                    with jd_tab_skills:
+                        req_skills = extract_jd_skills(sel["description_clean"], sel["role_clean"])
+                        st.write("Skills evaluated when your uploaded CV is parsed:")
+                        st.write(", ".join(f"`{s}`" for s in req_skills))
+                        st.info(
+                            f"CVs matching **> {CV_SHORTLIST_THRESHOLD:.0f}%** of the job description "
+                            "are automatically shortlisted with an interview slot; otherwise rejected with email feedback."
+                        )
+
+                    b_apply, b_close = st.columns([2, 1])
+                    with b_apply:
+                        if st.button(
+                            f"Select '{sel['role_clean']}' in Application Form",
+                            type="primary",
+                            key=f"preselect_role_{selected_rid}",
+                        ):
+                            st.session_state["preselected_apply_role"] = sel["role_clean"]
+                            st.session_state["candidate_flash"] = (
+                                "info",
+                                f"Role **{sel['role_clean']}** (`{sel['role_id_clean']}`) pre-selected. "
+                                "Switch to the **Apply for a Role** tab to upload your CV and apply.",
+                            )
+                            st.rerun()
+                    with b_close:
+                        if st.button("Close Details", key="close_jd_panel"):
+                            st.session_state.pop("selected_open_role_id", None)
+                            st.rerun()
+
+    with st.expander(f"Closed / Expired Roles ({len(closed_df)})"):
+        if closed_df.empty:
+            st.caption("No closed or expired roles.")
+        else:
+            display_closed = closed_df[
+                ["role_id_clean", "role_clean", "status_clean", "closes_clean", "reason"]
+            ].rename(
+                columns={
+                    "role_id_clean": "role_id",
+                    "role_clean": "role",
+                    "status_clean": "status",
+                    "closes_clean": "closes",
+                }
+            )
+            st.dataframe(display_closed, width="stretch", hide_index=True)
+
+
+def _render_candidate_login_tab() -> None:
+    """Render Candidate Sign-In page using Email as Login ID and generated password."""
+    st.subheader("Candidate Sign In")
+    st.caption(
+        "Sign in with your email and the password generated after submitting your application "
+        "to track/modify your application or chat with the assistant."
+    )
+
+    with st.form("candidate_login_form"):
+        login_email = st.text_input("Email (Login ID) *", placeholder="you@example.com")
+        login_password = st.text_input("Password *", type="password", placeholder="Enter your password")
+        cand_login_btn = st.form_submit_button("Sign In", type="primary")
+
+    if cand_login_btn:
+        cand_info, err_reason = authenticate_candidate_with_reason(login_email, login_password)
+        if cand_info:
+            st.session_state["candidate_user"] = cand_info
+            st.session_state.pop("chat_messages", None)
+            st.session_state.pop("chat_gemini_history", None)
+            st.session_state["candidate_flash"] = (
+                "success",
+                f"Signed in as **{cand_info['name']}** (`{cand_info['candidate_id']}`).",
+            )
+            st.rerun()
+        else:
+            st.error(err_reason)
+
+    st.info(
+        "New here? Switch to **Apply for a Role** to submit an application and receive a randomly "
+        "generated password. Existing seeded candidates (e.g., `bilal.ahmed@example.com`) can sign in "
+        "with default demo password `cand123`."
+    )
+
+
+def _render_apply_tab(
+    eval_vacancies_df: pd.DataFrame,
+    eval_today: pd.Timestamp,
+    logged_in_candidate: dict | None = None,
+) -> None:
+    """Render Apply for a Role with autofilled candidate_id, required email, optional CV, and password generation."""
+    today_str = eval_today.strftime("%Y-%m-%d")
+    open_roles = get_open_roles(eval_vacancies_df)
+
+    st.subheader("Submit an Application")
+    st.caption(
+        f"Your Candidate ID is autofilled automatically. Uploading a CV is optional—if attached, it is "
+        f"screened automatically (> {CV_SHORTLIST_THRESHOLD:.0f}% **shortlisted** with interview slot; "
+        f"<= {CV_SHORTLIST_THRESHOLD:.0f}% **rejected**). If omitted, an email is sent asking you to upload your CV."
+    )
+
+    new_creds = st.session_state.pop("new_candidate_credentials", None)
+    if new_creds:
+        with st.container(border=True):
+            st.success("Your Candidate Login Credentials (save these to sign in & use Slack):")
+            st.markdown(
+                f"- **Candidate ID (Autofilled):** `{new_creds['candidate_id']}`\n"
+                f"- **Email (Login ID):** `{new_creds['email']}`\n"
+                f"- **Generated Password:** `{new_creds['password']}`"
+            )
+            st.caption(
+                f"In Slack `#recruitment-desk`, type: `login {new_creds['email']} {new_creds['password']}`"
+            )
+
+    last_email = st.session_state.pop("last_email_preview", None)
+    if last_email:
+        with st.expander(f"Email Notification Dispatched ({last_email['delivery_status']})", expanded=True):
+            st.markdown(f"**To:** `{last_email['to_email']}`  |  **Subject:** {last_email['subject']}")
+            st.text(last_email["body"])
+
+    if not open_roles:
+        st.warning("Applications are currently paused because no roles have an open computed status.")
+        return
+
+    preselected = st.session_state.get("preselected_apply_role")
+    default_role_idx = open_roles.index(preselected) if preselected in open_roles else 0
+
+    if logged_in_candidate:
+        st.info(
+            f"Applying as **{logged_in_candidate['name']}** (`{logged_in_candidate['email']}`) — "
+            f"Candidate ID `{logged_in_candidate['candidate_id']}` will be autofilled."
+        )
+
+    with st.form("candidate_apply_form", clear_on_submit=True):
+        role_selected = st.selectbox("Select Open Role *", open_roles, index=default_role_idx)
+        if logged_in_candidate:
+            name_input = logged_in_candidate["name"]
+            email_input = logged_in_candidate["email"]
+        else:
+            c1, c2 = st.columns(2)
+            with c1:
+                name_input = st.text_input("Full Name *", placeholder="Enter your full name")
+            with c2:
+                email_input = st.text_input("Email Address *", placeholder="you@example.com")
+
+        uploaded_cv = st.file_uploader(
+            "Upload CV (PDF, DOCX, or TXT — Optional)",
+            type=["pdf", "docx", "txt", "md"],
+            help="Optional at submission; if omitted, we will email you a reminder to upload your CV.",
+        )
+        c3, c4 = st.columns([2, 1])
+        with c3:
+            skills_input = st.text_input(
+                "Skills Summary",
+                placeholder="e.g., Python, SQL, React, HR Operations",
+            )
+        with c4:
+            years_input = st.number_input(
+                "Years of Experience",
+                min_value=0,
+                max_value=60,
+                value=1,
+                step=1,
+            )
+        notes_input = st.text_area(
+            "Application Notes (optional)",
+            placeholder="Briefly describe your availability or relevant highlights...",
+        )
+        submitted = st.form_submit_button("Submit Application", type="primary")
+
+    if not submitted:
+        return
+
+    clean_name = name_input.strip()
+    clean_email = email_input.strip()
+    fresh_vacancies = evaluate_vacancies(load_csv(VACANCIES_PATH, VACANCIES_COLUMNS), eval_today)
+
+    if not is_role_open(role_selected, fresh_vacancies):
+        st.error(f"Role '{role_selected}' is currently closed and cannot accept applications.")
+        return
+    if not clean_name:
+        st.error("Full Name is required.")
+        return
+    if not clean_email or not EMAIL_REGEX.match(clean_email):
+        st.error("A valid Email Address is required (field is not optional).")
+        return
+
+    fresh_cand_users = load_csv(CANDIDATE_USERS_PATH, CANDIDATE_USERS_COLUMNS)
+    if not logged_in_candidate:
+        existing_acct = fresh_cand_users[
+            fresh_cand_users["email"].str.strip().str.lower() == clean_email.lower()
+        ]
+        if not existing_acct.empty:
+            st.error(
+                f"An account for `{clean_email}` already exists. Please sign in on the **Candidate Login** "
+                "tab first before submitting another application."
+            )
+            return
+
+    role_row = fresh_vacancies[fresh_vacancies["role_clean"].str.lower() == role_selected.strip().lower()].iloc[0]
+    role_id = role_row["role_id_clean"]
+    jd_text = role_row["description_clean"]
+
+    fresh_candidates = load_csv(CANDIDATES_PATH, CANDIDATES_COLUMNS)
+    fresh_applications = load_csv(APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+
+    if logged_in_candidate:
+        final_cand_id = logged_in_candidate["candidate_id"]
+        generated_password = ""
+    else:
+        final_cand_id = next_candidate_id(fresh_candidates, fresh_applications)
+        generated_password = generate_random_password(10)
+
+    final_app_id = next_application_id(fresh_applications)
+
+    if uploaded_cv is not None:
+        cv_bytes = uploaded_cv.getvalue()
+        try:
+            cv_text = parse_cv_bytes(uploaded_cv.name, cv_bytes)
+        except Exception as exc:
+            st.error(f"Could not parse uploaded CV '{uploaded_cv.name}': {exc}")
+            return
+        if not cv_text.strip():
+            st.error("The uploaded CV appears to be empty or image-only with no extractable text.")
+            return
+
+        match_result = score_cv_against_jd(cv_text, jd_text, role_selected)
+        match_pct = match_result["match_pct"]
+        match_pct_str = f"{match_pct:.1f}"
+        match_details_str = match_result["details"]
+        missing_terms = match_result["missing_terms"]
+
+        UPLOADED_CVS_DIR.mkdir(parents=True, exist_ok=True)
+        safe_cv_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", uploaded_cv.name)
+        stored_cv_name = f"{final_cand_id}_{safe_cv_name}"
+        (UPLOADED_CVS_DIR / stored_cv_name).write_bytes(cv_bytes)
+
+        if match_pct > CV_SHORTLIST_THRESHOLD:
+            final_status = "shortlisted"
+            email_outcome = "shortlisted"
+            assigned_slot = find_next_available_slot(
+                fresh_applications, eval_today.date() + timedelta(days=1)
+            )
+            pipeline_note = (
+                f"[{today_str}] submitted -> under_review -> CV match {match_pct:.1f}% (> {CV_SHORTLIST_THRESHOLD:.0f}%) "
+                f"-> shortlisted (interview slot: {assigned_slot})"
+            )
+        else:
+            final_status = "rejected"
+            email_outcome = "rejected"
+            assigned_slot = ""
+            pipeline_note = (
+                f"[{today_str}] submitted -> under_review -> CV match {match_pct:.1f}% (<= {CV_SHORTLIST_THRESHOLD:.0f}%) "
+                "-> rejected"
+            )
+    else:
+        stored_cv_name = ""
+        match_pct = 0.0
+        match_pct_str = ""
+        match_details_str = "CV not uploaded yet (upload reminder email sent)"
+        missing_terms = []
+        final_status = "submitted"
+        email_outcome = "cv_pending"
+        assigned_slot = ""
+        pipeline_note = f"[{today_str}] submitted without CV (email sent requesting CV upload)"
+
+    combined_notes = append_note(notes_input.strip(), pipeline_note)
+
+    if not logged_in_candidate:
+        new_cand_row = pd.DataFrame(
+            [
+                {
+                    "candidate_id": final_cand_id,
+                    "name": clean_name,
+                    "email": clean_email,
+                    "skills": skills_input.strip(),
+                    "years": str(int(years_input)),
+                }
+            ]
+        )
+        fresh_candidates = pd.concat([fresh_candidates, new_cand_row], ignore_index=True)
+        save_csv(fresh_candidates, CANDIDATES_PATH, CANDIDATES_COLUMNS)
+
+        new_cand_user = pd.DataFrame(
+            [
+                {
+                    "candidate_id": final_cand_id,
+                    "email": clean_email,
+                    "name": clean_name,
+                    "password_hash": hash_password(generated_password),
+                    "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                }
+            ]
+        )
+        fresh_cand_users = pd.concat([fresh_cand_users, new_cand_user], ignore_index=True)
+        save_csv(fresh_cand_users, CANDIDATE_USERS_PATH, CANDIDATE_USERS_COLUMNS)
+        st.session_state["new_candidate_credentials"] = {
+            "candidate_id": final_cand_id,
+            "email": clean_email,
+            "password": generated_password,
+        }
+
+    new_app_row = pd.DataFrame(
+        [
+            {
+                "application_id": final_app_id,
+                "candidate_id": final_cand_id,
+                "candidate_name": clean_name,
+                "email": clean_email,
+                "role_applied": role_selected,
+                "applied_date": today_str,
+                "status": final_status,
+                "interview_date": assigned_slot,
+                "cv_filename": stored_cv_name,
+                "cv_match_pct": match_pct_str,
+                "match_details": match_details_str,
+                "notes": combined_notes,
+            }
+        ]
+    )
+    fresh_applications = pd.concat([fresh_applications, new_app_row], ignore_index=True)
+    save_csv(fresh_applications, APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+
+    email_record = send_applicant_email(
+        application_id=final_app_id,
+        candidate_id=final_cand_id,
+        candidate_name=clean_name,
+        to_email=clean_email,
+        role_id=role_id,
+        role_title=role_selected,
+        match_pct=match_pct,
+        outcome_status=email_outcome,
+        interview_slot=assigned_slot,
+        missing_terms=missing_terms,
+        generated_password=generated_password,
+    )
+    st.session_state["last_email_preview"] = email_record
+    st.session_state.pop("preselected_apply_role", None)
+
+    invite_candidate_to_recruitment_desk(clean_email, final_cand_id)
+
+    if email_outcome == "cv_pending":
+        st.session_state["candidate_flash"] = (
+            "info",
+            f"Application **{final_app_id}** (`{final_cand_id}`) submitted for **{role_selected}**! "
+            f"No CV was attached — an email has been sent to `{clean_email}` requesting you to upload your CV.",
+        )
+    elif final_status == "shortlisted":
+        st.session_state["candidate_flash"] = (
+            "success",
+            f"Application **{final_app_id}** (`{final_cand_id}`) **shortlisted** for **{role_selected}** "
+            f"(CV match: **{match_pct:.1f}%**). Tentative interview slot: **{assigned_slot}**. "
+            f"Confirmation emailed to `{clean_email}`.",
+        )
+    else:
+        st.session_state["candidate_flash"] = (
+            "warning",
+            f"Application **{final_app_id}** (`{final_cand_id}`) scored **{match_pct:.1f}%** against the "
+            f"**{role_selected}** job description (threshold > {CV_SHORTLIST_THRESHOLD:.0f}%) and was marked **rejected**. "
+            f"Feedback emailed to `{clean_email}`.",
+        )
+    st.rerun()
+
+
+def _render_track_modify_tab(
+    eval_vacancies_df: pd.DataFrame,
+    applications_df: pd.DataFrame,
+    eval_today: pd.Timestamp,
+    candidate_user: dict,
+) -> None:
+    """Render Track / Modify Application scoped strictly to the logged-in candidate."""
+    today_str = eval_today.strftime("%Y-%m-%d")
+    open_roles = get_open_roles(eval_vacancies_df)
+    my_cid = candidate_user["candidate_id"].strip()
+
+    st.subheader("Your Applications")
+    st.caption(f"Autofilled Candidate ID: `{my_cid}` • Showing only your own applications.")
+
+    matches = applications_df[
+        applications_df["candidate_id"].str.strip().str.lower() == my_cid.lower()
+    ].copy()
+
+    if matches.empty:
+        st.info("You have not submitted any applications yet.")
+        return
+
+    st.dataframe(matches, width="stretch", hide_index=True)
+
+    st.markdown("#### Modify Application")
+    app_options = matches["application_id"].tolist()
+    selected_app_id = st.selectbox(
+        "Select Your Application",
+        app_options,
+        format_func=lambda aid: (
+            f"{aid} — {matches.loc[matches['application_id'] == aid, 'role_applied'].iloc[0]} "
+            f"({matches.loc[matches['application_id'] == aid, 'status'].iloc[0]})"
+        ),
+        key="candidate_mod_app_id",
+    )
+    current_app = matches[matches["application_id"] == selected_app_id].iloc[0]
+    current_role = current_app["role_applied"].strip()
+
+    action = st.radio(
+        "Select Action",
+        ["Upload CV", "Update Skills", "Switch Applied Role", "Reschedule Interview", "Request Withdrawal"],
+        horizontal=True,
+        key="candidate_mod_action",
+    )
+
+    pending_mod = st.session_state.get("candidate_pending_mod")
+    if pending_mod and (
+        pending_mod.get("candidate_id") != my_cid
+        or pending_mod.get("application_id") != selected_app_id
+        or pending_mod.get("action") != action
+    ):
+        st.session_state.pop("candidate_pending_mod", None)
+        pending_mod = None
+
+    if action == "Request Withdrawal":
+        st.info("Withdrawals require approval from an admin user before taking effect.")
+
+    with st.form("candidate_modify_form"):
+        if action == "Upload CV":
+            later_cv = st.file_uploader(
+                "Upload CV (PDF, DOCX, or TXT) *",
+                type=["pdf", "docx", "txt", "md"],
+                key="track_upload_cv_file",
+            )
+            action_note = st.text_input(
+                "Note (optional)",
+                placeholder="Optional note about your uploaded CV",
+            )
+        elif action == "Update Skills":
+            new_skill_input = st.text_input(
+                "New Skill to Add *",
+                placeholder="e.g., Docker, Kubernetes, GraphQL",
+                key="track_new_skill_input",
+            )
+            action_note = st.text_input(
+                "Note (optional)",
+                placeholder="Optional context for adding this skill",
+            )
+        elif action == "Switch Applied Role":
+            other_open_roles = [r for r in open_roles if r.lower() != current_role.lower()]
+            if other_open_roles:
+                target_role = st.selectbox("Switch to Open Role *", other_open_roles)
+            else:
+                target_role = None
+                st.warning("No other open roles are currently available to switch into.")
+            action_note = st.text_input(
+                "Note for Role Switch (optional)",
+                placeholder="Optional explanation for switching roles",
+            )
+        elif action == "Reschedule Interview":
+            default_date, default_time = parse_interview_slot(current_app["interview_date"], eval_today)
+            min_date = min(default_date, eval_today.date())
+            c_d, c_t = st.columns(2)
+            with c_d:
+                new_idate = st.date_input(
+                    "Preferred Interview Date *",
+                    value=max(default_date, eval_today.date()),
+                    min_value=min_date,
+                )
+            with c_t:
+                time_idx = INTERVIEW_TIME_SLOTS.index(default_time) if default_time in INTERVIEW_TIME_SLOTS else 0
+                new_itime = st.selectbox("Preferred Time Slot *", INTERVIEW_TIME_SLOTS, index=time_idx)
+            action_note = st.text_input(
+                "Reschedule Note *",
+                placeholder="e.g., Requesting afternoon slot",
+            )
+        else:  # Request Withdrawal
+            action_note = st.text_area(
+                "Withdrawal Reason *",
+                placeholder="Please share your reason for requesting withdrawal...",
+            )
+
+        submit_mod = st.form_submit_button("Review Action", type="primary")
+
+    if submit_mod:
+        fresh_apps = load_csv(APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+        idx_mask = (
+            (fresh_apps["application_id"].str.strip() == selected_app_id)
+            & (fresh_apps["candidate_id"].str.strip().str.lower() == my_cid.lower())
+        )
+        if not idx_mask.any():
+            st.error("Selected application could not be found for your account.")
+            return
+
+        row_idx = fresh_apps.index[idx_mask][0]
+        fresh_status = fresh_apps.at[row_idx, "status"].strip().lower()
+
+        if fresh_status in TERMINAL_STATUSES:
+            st.error(f"Application {selected_app_id} is `{fresh_status}` and can no longer be modified.")
+            return
+
+        if action == "Upload CV":
+            if later_cv is None:
+                st.error("Please choose a CV file to upload.")
+                return
+            cv_bytes = later_cv.getvalue()
+            try:
+                cv_text = parse_cv_bytes(later_cv.name, cv_bytes)
+            except Exception as exc:
+                st.error(f"Could not parse uploaded CV '{later_cv.name}': {exc}")
+                return
+            if not cv_text.strip():
+                st.error("The uploaded CV appears to be empty or image-only with no extractable text.")
+                return
+            st.session_state["candidate_pending_mod"] = {
+                "candidate_id": my_cid,
+                "application_id": selected_app_id,
+                "action": action,
+                "question": (
+                    f"Please confirm: upload CV **{later_cv.name}** and run CV screening for "
+                    f"**{selected_app_id}** ({current_role})?"
+                ),
+                "payload": {
+                    "cv_name": later_cv.name,
+                    "cv_bytes": cv_bytes,
+                    "cv_text": cv_text,
+                    "action_note": action_note.strip(),
+                },
+            }
+            st.rerun()
+
+        elif action == "Update Skills":
+            clean_skill = (new_skill_input or "").strip()
+            if not clean_skill:
+                st.error("Please enter a skill to add.")
+                return
+            st.session_state["candidate_pending_mod"] = {
+                "candidate_id": my_cid,
+                "application_id": selected_app_id,
+                "action": action,
+                "question": (
+                    f"Please confirm: add skill **{clean_skill}** to your profile and application "
+                    f"(**{my_cid}** / **{selected_app_id}**)?"
+                ),
+                "payload": {
+                    "new_skill": clean_skill,
+                    "action_note": action_note.strip(),
+                },
+            }
+            st.rerun()
+
+        elif action == "Switch Applied Role":
+            if not target_role:
+                st.error("No open target role available.")
+                return
+            fresh_vacancies = evaluate_vacancies(load_csv(VACANCIES_PATH, VACANCIES_COLUMNS), eval_today)
+            if not is_role_open(target_role, fresh_vacancies):
+                st.error(f"Role '{target_role}' is closed and cannot be selected.")
+                return
+            st.session_state["candidate_pending_mod"] = {
+                "candidate_id": my_cid,
+                "application_id": selected_app_id,
+                "action": action,
+                "question": (
+                    f"Please confirm: switch **{selected_app_id}** from **{current_role}** to "
+                    f"**{target_role}** and reset status to `submitted`?"
+                ),
+                "payload": {
+                    "target_role": target_role,
+                    "action_note": action_note.strip(),
+                },
+            }
+            st.rerun()
+
+        elif action == "Reschedule Interview":
+            if fresh_status not in SLOT_HOLDING_STATUSES:
+                st.error(
+                    f"Only `shortlisted` or `interview_scheduled` applications can reschedule an interview "
+                    f"(current stage: `{fresh_status}`)."
+                )
+                return
+            if not action_note.strip():
+                st.error("Please provide a brief reschedule note.")
+                return
+            slot_str = f"{new_idate.strftime('%Y-%m-%d')} {new_itime}"
+            conflict = find_slot_conflict(fresh_apps, slot_str, exclude_app_id=selected_app_id)
+            if conflict:
+                st.error(
+                    f"Time slot **{slot_str}** is already booked. Please choose another date or time."
+                )
+                return
+            st.session_state["candidate_pending_mod"] = {
+                "candidate_id": my_cid,
+                "application_id": selected_app_id,
+                "action": action,
+                "question": (
+                    f"Please confirm: reschedule your interview for **{selected_app_id}** "
+                    f"({current_role}) to **{slot_str}**?"
+                ),
+                "payload": {
+                    "slot_str": slot_str,
+                    "action_note": action_note.strip(),
+                },
+            }
+            st.rerun()
+
+        else:  # Request Withdrawal
+            if not action_note.strip():
+                st.error("Please provide a withdrawal reason.")
+                return
+            st.session_state["candidate_pending_mod"] = {
+                "candidate_id": my_cid,
+                "application_id": selected_app_id,
+                "action": action,
+                "question": (
+                    f"Please confirm: submit a withdrawal request for **{selected_app_id}** "
+                    f"({current_role}) with reason: _{action_note.strip()}_?"
+                ),
+                "payload": {
+                    "reason": action_note.strip(),
+                },
+            }
+            st.rerun()
+
+    pending_mod = st.session_state.get("candidate_pending_mod")
+    if (
+        pending_mod
+        and pending_mod.get("candidate_id") == my_cid
+        and pending_mod.get("application_id") == selected_app_id
+    ):
+        st.warning(pending_mod["question"])
+        c_yes, c_no = st.columns(2)
+        with c_yes:
+            confirm_exec = st.button("Yes, Confirm Action", type="primary", key="confirm_candidate_mod_btn")
+        with c_no:
+            cancel_exec = st.button("Cancel", key="cancel_candidate_mod_btn")
+
+        if cancel_exec:
+            st.session_state.pop("candidate_pending_mod", None)
+            st.session_state["candidate_flash"] = ("info", "Action cancelled — no changes were made.")
+            st.rerun()
+
+        if confirm_exec:
+            st.session_state.pop("candidate_pending_mod", None)
+            mod_action = pending_mod["action"]
+            payload = pending_mod["payload"]
+
+            fresh_apps = load_csv(APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+            idx_mask = (
+                (fresh_apps["application_id"].str.strip() == selected_app_id)
+                & (fresh_apps["candidate_id"].str.strip().str.lower() == my_cid.lower())
+            )
+            if not idx_mask.any():
+                st.error("Selected application could not be found for your account.")
+                return
+
+            row_idx = fresh_apps.index[idx_mask][0]
+            fresh_status = fresh_apps.at[row_idx, "status"].strip().lower()
+            existing_notes = fresh_apps.at[row_idx, "notes"]
+
+            if fresh_status in TERMINAL_STATUSES:
+                st.error(f"Application {selected_app_id} is `{fresh_status}` and can no longer be modified.")
+                return
+
+            if mod_action == "Upload CV":
+                cv_name = payload["cv_name"]
+                cv_bytes = payload["cv_bytes"]
+                cv_text = payload["cv_text"]
+                action_note = payload.get("action_note", "")
+
+                fresh_vacancies = evaluate_vacancies(load_csv(VACANCIES_PATH, VACANCIES_COLUMNS), eval_today)
+                role_applied = fresh_apps.at[row_idx, "role_applied"].strip()
+                role_matches = fresh_vacancies[
+                    fresh_vacancies["role_clean"].str.lower() == role_applied.lower()
+                ]
+                role_id = role_matches.iloc[0]["role_id_clean"] if not role_matches.empty else "JOB-000"
+                jd_text = (
+                    role_matches.iloc[0]["description_clean"]
+                    if not role_matches.empty
+                    else _default_jd_for_role(role_applied)
+                )
+
+                match_result = score_cv_against_jd(cv_text, jd_text, role_applied)
+                match_pct = match_result["match_pct"]
+                UPLOADED_CVS_DIR.mkdir(parents=True, exist_ok=True)
+                safe_cv_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", cv_name)
+                stored_cv_name = f"{my_cid}_{safe_cv_name}"
+                (UPLOADED_CVS_DIR / stored_cv_name).write_bytes(cv_bytes)
+
+                if match_pct > CV_SHORTLIST_THRESHOLD:
+                    new_status = "shortlisted"
+                    slot_val = fresh_apps.at[row_idx, "interview_date"].strip() or find_next_available_slot(
+                        fresh_apps, eval_today.date() + timedelta(days=1), exclude_app_id=selected_app_id
+                    )
+                    note_msg = (
+                        f"[{today_str}] CV uploaded ({stored_cv_name}) -> under_review -> CV match {match_pct:.1f}% "
+                        f"(> {CV_SHORTLIST_THRESHOLD:.0f}%) -> shortlisted (slot: {slot_val})"
+                    )
+                    flash_msg = (
+                        f"Task Completed: CV uploaded for **{selected_app_id}** (**{match_pct:.1f}%** match) — "
+                        f"**shortlisted** with interview slot **{slot_val}**!"
+                    )
+                else:
+                    new_status = "rejected"
+                    slot_val = ""
+                    note_msg = (
+                        f"[{today_str}] CV uploaded ({stored_cv_name}) -> under_review -> CV match {match_pct:.1f}% "
+                        f"(<= {CV_SHORTLIST_THRESHOLD:.0f}%) -> rejected"
+                    )
+                    flash_msg = (
+                        f"Task Completed: CV uploaded for **{selected_app_id}** (**{match_pct:.1f}%** match <= "
+                        f"{CV_SHORTLIST_THRESHOLD:.0f}%) — marked **rejected**; email notification sent."
+                    )
+                if action_note:
+                    note_msg += f" ({action_note})"
+
+                fresh_apps.at[row_idx, "status"] = new_status
+                fresh_apps.at[row_idx, "interview_date"] = slot_val
+                fresh_apps.at[row_idx, "cv_filename"] = stored_cv_name
+                fresh_apps.at[row_idx, "cv_match_pct"] = f"{match_pct:.1f}"
+                fresh_apps.at[row_idx, "match_details"] = match_result["details"]
+                fresh_apps.at[row_idx, "notes"] = append_note(existing_notes, note_msg)
+                save_csv(fresh_apps, APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+
+                to_email = fresh_apps.at[row_idx, "email"].strip() or candidate_user["email"]
+                send_applicant_email(
+                    application_id=selected_app_id,
+                    candidate_id=my_cid,
+                    candidate_name=candidate_user["name"],
+                    to_email=to_email,
+                    role_id=role_id,
+                    role_title=role_applied,
+                    match_pct=match_pct,
+                    outcome_status=new_status,
+                    interview_slot=slot_val,
+                    missing_terms=match_result["missing_terms"],
+                )
+                notify_candidate_task_completion(
+                    candidate_user, flash_msg, tool_names=["upload_cv"], source="portal_form"
+                )
+
+            elif mod_action == "Update Skills":
+                clean_skill = payload["new_skill"]
+                action_note = payload.get("action_note", "")
+                skill_res = mcp_client_bridge.call_mcp_tool(
+                    "update_skill",
+                    {
+                        "candidate_id": my_cid,
+                        "new_skill": clean_skill,
+                        "auth_candidate_id": my_cid,
+                    },
+                )
+                if "error" in skill_res:
+                    st.error(skill_res["error"])
+                    return
+                if action_note:
+                    updated_apps = load_csv(APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+                    m_idx = updated_apps.index[
+                        updated_apps["application_id"].str.strip() == selected_app_id
+                    ]
+                    if len(m_idx) > 0:
+                        r_i = m_idx[0]
+                        updated_apps.at[r_i, "notes"] = append_note(
+                            updated_apps.at[r_i, "notes"], f"Skill note: {action_note}"
+                        )
+                        save_csv(updated_apps, APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+                flash_msg = (
+                    f"Task Completed: Added skill **{clean_skill}** to your profile (`{my_cid}`) "
+                    f"and applications."
+                )
+                notify_candidate_task_completion(
+                    candidate_user, flash_msg, tool_names=["update_skill"], source="portal_form"
+                )
+
+            elif mod_action == "Switch Applied Role":
+                target_role = payload["target_role"]
+                action_note = payload.get("action_note", "")
+                fresh_vacancies = evaluate_vacancies(load_csv(VACANCIES_PATH, VACANCIES_COLUMNS), eval_today)
+                if not is_role_open(target_role, fresh_vacancies):
+                    st.error(f"Role '{target_role}' is closed and cannot be selected.")
+                    return
+                old_role = fresh_apps.at[row_idx, "role_applied"]
+                fresh_apps.at[row_idx, "role_applied"] = target_role
+                fresh_apps.at[row_idx, "status"] = "submitted"
+                fresh_apps.at[row_idx, "interview_date"] = ""
+                note_msg = f"[{today_str}] Role switched from {old_role} to {target_role}"
+                if action_note:
+                    note_msg += f" ({action_note})"
+                fresh_apps.at[row_idx, "notes"] = append_note(existing_notes, note_msg)
+                save_csv(fresh_apps, APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+                flash_msg = (
+                    f"Task Completed: Application **{selected_app_id}** switched to **{target_role}** "
+                    f"and reset to `submitted`."
+                )
+                notify_candidate_task_completion(
+                    candidate_user, flash_msg, tool_names=["switch_role"], source="portal_form"
+                )
+
+            elif mod_action == "Reschedule Interview":
+                slot_str = payload["slot_str"]
+                action_note = payload.get("action_note", "")
+                if fresh_status not in SLOT_HOLDING_STATUSES:
+                    st.error(
+                        f"Only `shortlisted` or `interview_scheduled` applications can reschedule an interview "
+                        f"(current stage: `{fresh_status}`)."
+                    )
+                    return
+                conflict = find_slot_conflict(fresh_apps, slot_str, exclude_app_id=selected_app_id)
+                if conflict:
+                    st.error(
+                        f"Time slot **{slot_str}** is already booked. Please choose another date or time."
+                    )
+                    return
+                fresh_apps.at[row_idx, "interview_date"] = slot_str
+                note_msg = f"[{today_str}] Interview rescheduled to {slot_str}: {action_note}"
+                fresh_apps.at[row_idx, "notes"] = append_note(existing_notes, note_msg)
+                save_csv(fresh_apps, APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+                flash_msg = f"Task Completed: Interview slot for **{selected_app_id}** updated to **{slot_str}**."
+                notify_candidate_task_completion(
+                    candidate_user, flash_msg, tool_names=["reschedule_interview"], source="portal_form"
+                )
+
+            else:  # Request Withdrawal (admin approval required)
+                result = submit_withdrawal_request(
+                    candidate_id=my_cid,
+                    reason=payload["reason"],
+                    application_id=selected_app_id,
+                )
+                if "error" in result:
+                    st.error(result["error"])
+                    return
+                if result.get("already_pending"):
+                    flash_msg = (
+                        f"A withdrawal request for **{selected_app_id}** is already pending admin approval."
+                    )
+                elif result.get("created_requests"):
+                    req_id = result["created_requests"][0]["request_id"]
+                    flash_msg = (
+                        f"Task Completed: Withdrawal request **{req_id}** submitted for **{selected_app_id}**. "
+                        "An admin user must approve it before the application is withdrawn."
+                    )
+                    notify_candidate_task_completion(
+                        candidate_user, flash_msg, tool_names=["withdraw_application"], source="portal_form"
+                    )
+                else:
+                    st.warning(result.get("message", "Could not submit withdrawal request."))
+                    return
+
+            st.session_state["candidate_flash"] = ("success", flash_msg)
+            st.rerun()
+
+
+def _render_chat_assistant_tab(eval_today: pd.Timestamp, candidate_user: dict) -> None:
+    """Render Candidate AI Assistant chat box with Slack #recruitment-desk reply sync."""
+    my_cid = candidate_user["candidate_id"]
+    my_name = candidate_user["name"]
+
+    if "chat_messages" not in st.session_state:
+        st.session_state["chat_messages"] = [
+            {
+                "role": "assistant",
+                "text": (
+                    f"Hi **{my_name}** (`{my_cid}`)! I'm your **Recruitment Desk Assistant**. I can help you:\n"
+                    "- View **your** profile & applications (`get_candidate`)\n"
+                    "- Check open roles, Role IDs, and Job Descriptions (`list_open_vacancies`, `check_vacancy`)\n"
+                    "- Add a new skill to **your** profile & application (`update_skill`)\n"
+                    "- Reschedule **your** shortlisted/scheduled interview (`reschedule_interview`)\n"
+                    "- Submit a withdrawal request for **your** application (`withdraw_application`)"
+                ),
+                "tools": [],
+            }
+        ]
+    if "chat_gemini_history" not in st.session_state:
+        st.session_state["chat_gemini_history"] = []
+
+    h_col, b_ref, b_clr = st.columns([3.2, 1.1, 0.9])
+    with h_col:
+        st.subheader("Chat with Recruitment Assistant")
+        st.caption(
+            f"Signed in as `{my_cid}` (`{candidate_user['email']}`) • Connected via **MCP Server** (`mcp_server.py`) • "
+            "Syncs your Slack `#recruitment-desk` replies from `slack_activity.csv`."
+        )
+    with b_ref:
+        if st.button("Refresh Slack Replies", key="refresh_candidate_slack_chat"):
+            st.rerun()
+    with b_clr:
+        if st.button("Clear Chat", key="clear_candidate_chat"):
+            st.session_state.pop("chat_messages", None)
+            st.session_state.pop("chat_gemini_history", None)
+            st.session_state.pop("chat_pending_state", None)
+            st.rerun()
+
+    slack_rows = load_candidate_slack_history(my_cid)
+    existing_assistant_texts = {
+        (m.get("text") or "").strip()
+        for m in st.session_state["chat_messages"]
+        if m.get("role") == "assistant"
+    }
+    visible_slack_rows = [
+        srow
+        for srow in slack_rows
+        if not (
+            str(srow.get("event_type", "")).endswith("_completion")
+            and (srow.get("bot_reply") or "").strip() in existing_assistant_texts
+        )
+    ]
+
+    chat_box = st.container(height=420)
+    with chat_box:
+        for msg in st.session_state["chat_messages"]:
+            with st.chat_message(msg["role"]):
+                st.markdown(msg["text"])
+                tools_used = msg.get("tools") or []
+                if tools_used:
+                    with st.expander(f"Tools used ({len(tools_used)})"):
+                        for t in tools_used:
+                            st.markdown(f"**`{t['name']}`** — args: `{json.dumps(t['args'])}`")
+                            st.json(t["result"])
+
+        if visible_slack_rows:
+            st.divider()
+            st.caption(f"Synced Slack `#recruitment-desk` Conversations for `{my_cid}` ({len(visible_slack_rows)})")
+            for srow in visible_slack_rows:
+                ts_label = srow.get("timestamp", "")
+                with st.chat_message("user"):
+                    st.caption(f"Slack (`{srow.get('event_type', 'slack')}`) • {ts_label}")
+                    st.markdown(srow.get("user_message", ""))
+                with st.chat_message("assistant"):
+                    tools_label = srow.get("tools_used", "none")
+                    st.caption(f"Slack Bot Reply • Tools: `{tools_label}` • {ts_label}")
+                    st.markdown(srow.get("bot_reply", ""))
+
+    user_prompt = st.chat_input(
+        "Ask about open roles, check your application, add a skill, reschedule, or request withdrawal...",
+        key="candidate_chat_input",
+    )
+    if user_prompt:
+        st.session_state["chat_messages"].append({"role": "user", "text": user_prompt, "tools": []})
+        try:
+            with st.spinner("Assistant is thinking..."):
+                reply_text, tools_used = run_candidate_agent_turn(
+                    user_prompt, eval_today, authenticated_candidate_id=my_cid
+                )
+        except Exception as exc:
+            reply_text = f"Sorry, I hit an error contacting the assistant: `{exc}`"
+            tools_used = []
+        st.session_state["chat_messages"].append(
+            {"role": "assistant", "text": reply_text, "tools": tools_used}
+        )
+        completed_mutating_tools = [
+            t["name"]
+            for t in tools_used
+            if t.get("name") in mcp_client_bridge.MUTATING_CANDIDATE_TOOLS
+            and isinstance(t.get("result"), dict)
+            and "error" not in t["result"]
+        ]
+        if completed_mutating_tools and "task completed" in (reply_text or "").lower():
+            notify_candidate_task_completion(
+                candidate_user,
+                reply_text,
+                tool_names=completed_mutating_tools,
+                source="chatbot",
+            )
+        st.rerun()
+
+
+def render_candidate_portal(
+    candidates_df: pd.DataFrame,
+    eval_vacancies_df: pd.DataFrame,
+    applications_df: pd.DataFrame,
+    eval_today: pd.Timestamp,
+) -> None:
+    candidate_user = st.session_state.get("candidate_user")
+
+    if candidate_user:
+        h_col, out_col = st.columns([4, 1])
+        with h_col:
+            st.title("Candidate Portal")
+            st.caption(
+                f"Signed in as **{candidate_user['name']}** (`{candidate_user['email']}`) • "
+                f"Candidate ID: `{candidate_user['candidate_id']}`"
+            )
+        with out_col:
+            if st.button("Sign Out", key="candidate_logout_btn"):
+                st.session_state.pop("candidate_user", None)
+                st.session_state.pop("chat_messages", None)
+                st.session_state.pop("chat_gemini_history", None)
+                st.session_state.pop("chat_pending_state", None)
+                st.session_state.pop("candidate_pending_mod", None)
+                st.session_state["candidate_flash"] = ("info", "Signed out of Candidate Portal.")
+                st.rerun()
+
+        show_flash("candidate_flash")
+
+        tab_vacancies, tab_apply, tab_track, tab_chat = st.tabs(
+            ["Open Vacancies", "Apply for a Role", "Track / Modify Application", "Chat with Assistant"]
+        )
+        with tab_vacancies:
+            _render_open_vacancies_tab(eval_vacancies_df)
+        with tab_apply:
+            _render_apply_tab(eval_vacancies_df, eval_today, logged_in_candidate=candidate_user)
+        with tab_track:
+            _render_track_modify_tab(eval_vacancies_df, applications_df, eval_today, candidate_user)
+        with tab_chat:
+            _render_chat_assistant_tab(eval_today, candidate_user)
+    else:
+        st.title("Candidate Portal")
+        st.caption(
+            "Sign in with your email and generated password, browse open positions, "
+            "or apply for a role to receive your candidate login credentials."
+        )
+        show_flash("candidate_flash")
+
+        tab_login, tab_vacancies, tab_apply = st.tabs(
+            ["Candidate Login", "Open Vacancies", "Apply for a Role"]
+        )
+        with tab_login:
+            _render_candidate_login_tab()
+        with tab_vacancies:
+            _render_open_vacancies_tab(eval_vacancies_df)
+        with tab_apply:
+            _render_apply_tab(eval_vacancies_df, eval_today, logged_in_candidate=None)
+
+
+# ---------------------------------------------------------------------------
+# View 2: Admin Dashboard (Authenticated)
+# ---------------------------------------------------------------------------
+def _render_admin_login() -> None:
+    """Render login form for Admin Dashboard."""
+    st.title("Admin Dashboard — Sign In")
+    st.caption("Admin authentication is required to manage applications, approve withdrawals, and edit vacancies.")
+    show_flash("admin_flash")
+
+    with st.form("admin_login_form"):
+        username = st.text_input("Username", placeholder="e.g., admin")
+        password = st.text_input("Password", type="password", placeholder="Enter password")
+        login_btn = st.form_submit_button("Sign In", type="primary")
+
+    if login_btn:
+        user_info, err_reason = authenticate_admin_with_reason(username, password)
+        if user_info:
+            st.session_state["admin_user"] = user_info
+            st.session_state["admin_flash"] = (
+                "success",
+                f"Signed in as **{user_info['username']}** ({user_info['full_name']}).",
+            )
+            st.rerun()
+        else:
+            st.error(err_reason)
+
+    st.info("Default seeded admin account: username `admin`, password `admin123` (add new users in the Admin Users tab).")
+
+
+def render_admin_dashboard(
+    candidates_df: pd.DataFrame,
+    eval_vacancies_df: pd.DataFrame,
+    applications_df: pd.DataFrame,
+    eval_today: pd.Timestamp,
+) -> None:
+    admin_user = st.session_state.get("admin_user")
+    if not admin_user:
+        _render_admin_login()
+        return
+
+    header_col, user_col = st.columns([4, 1])
+    with header_col:
+        st.title("Admin Dashboard")
+        st.caption(
+            f"HR operations desk • Signed in as **{admin_user['username']}** ({admin_user['full_name']})"
+        )
+    with user_col:
+        if st.button("Sign Out", key="admin_logout_btn"):
+            st.session_state.pop("admin_user", None)
+            st.session_state["admin_flash"] = ("info", "Signed out of Admin Dashboard.")
+            st.rerun()
+
+    show_flash("admin_flash")
+
+    withdrawal_requests_df = load_csv(WITHDRAWAL_REQUESTS_PATH, WITHDRAWAL_REQUESTS_COLUMNS)
+    pending_withdrawals_df = withdrawal_requests_df[
+        withdrawal_requests_df["approval_status"].str.strip().str.lower() == "pending"
+    ].copy()
+
+    open_roles_count = int((eval_vacancies_df["computed_status"] == "open").sum())
+    total_candidates_count = len(candidates_df)
+    total_apps_count = len(applications_df)
+    interviews_scheduled_count = int(
+        (applications_df["status"].str.strip().str.lower() == "interview_scheduled").sum()
+    )
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Open Roles", open_roles_count)
+    k2.metric("Total Candidates", total_candidates_count)
+    k3.metric("Total Applications", total_apps_count)
+    k4.metric("Interviews Scheduled", interviews_scheduled_count)
+
+    tab_apps, tab_vacancies, tab_candidates, tab_users, tab_slack_mcp = st.tabs(
+        ["Manage Applications", "Manage Vacancies", "Candidates Directory", "Admin Users", "Slack & MCP"]
+    )
+
+    # --- Tab 1: Manage Applications ---
+    with tab_apps:
+        st.subheader(f"Pending Withdrawal Approvals ({len(pending_withdrawals_df)})")
+        if pending_withdrawals_df.empty:
+            st.caption("No candidate withdrawal requests awaiting approval.")
+        else:
+            for _, req in pending_withdrawals_df.iterrows():
+                req_id = req["request_id"].strip()
+                with st.container(border=True):
+                    info_col, act_col = st.columns([3, 1])
+                    with info_col:
+                        st.markdown(
+                            f"**{req_id}** — `{req['application_id']}` • "
+                            f"**{req['candidate_name']}** (`{req['candidate_id']}`) for **{req['role_applied']}**"
+                        )
+                        st.caption(f"Requested: {req['requested_at']} | Reason: {req['reason']}")
+                    with act_col:
+                        b1, b2 = st.columns(2)
+                        with b1:
+                            if st.button("Approve", type="primary", key=f"approve_wdr_{req_id}"):
+                                ok, msg = review_withdrawal_request(
+                                    req_id, approve=True, admin_username=admin_user["username"]
+                                )
+                                st.session_state["admin_flash"] = ("success" if ok else "error", msg)
+                                st.rerun()
+                        with b2:
+                            if st.button("Reject", key=f"reject_wdr_{req_id}"):
+                                ok, msg = review_withdrawal_request(
+                                    req_id, approve=False, admin_username=admin_user["username"]
+                                )
+                                st.session_state["admin_flash"] = ("info" if ok else "error", msg)
+                                st.rerun()
+
+        st.divider()
+        st.subheader("Applications Pipeline & CV Match Scores")
+        st.caption(
+            "Pipeline: `submitted` → `under_review` → `shortlisted` / `rejected` → "
+            "`interview_scheduled` → `hired` / `rejected`"
+        )
+
+        f1, f2, f3 = st.columns(3)
+        all_roles = sorted(
+            {r.strip() for r in applications_df["role_applied"].tolist() if r.strip()}
+        )
+        existing_statuses = sorted(
+            {s.strip() for s in applications_df["status"].tolist() if s.strip()}
+        )
+        status_options = list(dict.fromkeys(APPLICATION_STATUSES + existing_statuses))
+
+        with f1:
+            role_filter = st.selectbox("Filter by Role", ["All"] + all_roles, key="admin_role_filter")
+        with f2:
+            status_filter = st.selectbox("Filter by Status", ["All"] + status_options, key="admin_status_filter")
+        with f3:
+            search_cand = st.text_input(
+                "Search Candidate Name or ID",
+                placeholder="e.g., Ayesha or C-001",
+                key="admin_app_search",
+            ).strip()
+
+        filtered_apps = applications_df.copy()
+        if role_filter != "All":
+            filtered_apps = filtered_apps[filtered_apps["role_applied"].str.strip() == role_filter]
+        if status_filter != "All":
+            filtered_apps = filtered_apps[filtered_apps["status"].str.strip() == status_filter]
+        if search_cand:
+            q = search_cand.lower()
+            filtered_apps = filtered_apps[
+                filtered_apps["candidate_name"].str.lower().str.contains(q, na=False)
+                | filtered_apps["candidate_id"].str.lower().str.contains(q, na=False)
+            ]
+
+        display_apps = filtered_apps.copy()
+        display_apps["cv_match_%"] = display_apps["cv_match_pct"].apply(
+            lambda v: f"{v}%" if str(v).strip() else "—"
+        )
+        table_cols = [
+            "application_id",
+            "candidate_id",
+            "candidate_name",
+            "email",
+            "role_applied",
+            "applied_date",
+            "status",
+            "interview_date",
+            "cv_match_%",
+            "cv_filename",
+            "notes",
+        ]
+        st.dataframe(display_apps[table_cols], width="stretch", hide_index=True)
+
+        st.markdown("#### Advance Pipeline Stage & Schedule / Update Interview")
+        if applications_df.empty:
+            st.info("No applications available to update.")
+        else:
+            all_app_ids = applications_df["application_id"].tolist()
+            selected_app_id = st.selectbox(
+                "Select Application ID to Update",
+                all_app_ids,
+                format_func=lambda aid: (
+                    f"{aid} — {applications_df.loc[applications_df['application_id'] == aid, 'candidate_name'].iloc[0]} "
+                    f"({applications_df.loc[applications_df['application_id'] == aid, 'role_applied'].iloc[0]} • "
+                    f"{applications_df.loc[applications_df['application_id'] == aid, 'status'].iloc[0]})"
+                ),
+                key="admin_select_app_id",
+            )
+            selected_row = applications_df[applications_df["application_id"] == selected_app_id].iloc[0]
+            curr_status = selected_row["status"].strip().lower()
+            allowed_statuses = get_allowed_next_statuses(curr_status)
+
+            cv_pct_str = selected_row["cv_match_pct"].strip()
+            cv_pct_display = f"**{cv_pct_str}%**" if cv_pct_str else "N/A (no CV uploaded)"
+            st.caption(
+                f"Current Stage: **`{curr_status}`** | Allowed Transitions: "
+                + ", ".join(f"`{s}`" for s in allowed_statuses)
+                + f" | CV Match: {cv_pct_display}"
+            )
+            if selected_row["match_details"].strip():
+                st.caption(f"CV Breakdown (`{selected_row['cv_filename']}`): {selected_row['match_details']}")
+
+            existing_slot = selected_row["interview_date"].strip()
+            if existing_slot:
+                default_date, default_time = parse_interview_slot(existing_slot, eval_today)
+            else:
+                next_free = find_next_available_slot(
+                    applications_df,
+                    eval_today.date() + timedelta(days=1),
+                    exclude_app_id=selected_app_id,
+                )
+                default_date, default_time = parse_interview_slot(next_free, eval_today)
+            min_date = min(default_date, eval_today.date())
+
+            with st.form(f"admin_update_app_form_{selected_app_id}"):
+                c1, c2, c3 = st.columns(3)
+                with c1:
+                    new_status = st.selectbox(
+                        "Next Pipeline Status",
+                        allowed_statuses,
+                        index=0,
+                    )
+                with c2:
+                    sched_date = st.date_input(
+                        "Interview Date (shortlisted / interview_scheduled)",
+                        value=default_date,
+                        min_value=min_date,
+                    )
+                with c3:
+                    t_idx = INTERVIEW_TIME_SLOTS.index(default_time) if default_time in INTERVIEW_TIME_SLOTS else 0
+                    sched_time = st.selectbox(
+                        "Interview Time Slot",
+                        INTERVIEW_TIME_SLOTS,
+                        index=t_idx,
+                    )
+
+                booked_on_date = get_booked_slots_for_date(
+                    applications_df, sched_date.strftime("%Y-%m-%d"), exclude_app_id=selected_app_id
+                )
+                if booked_on_date:
+                    booked_summary = ", ".join(
+                        f"{b['time']} ({b['application_id']})" for b in booked_on_date
+                    )
+                    st.caption(f"Already booked on {sched_date.strftime('%Y-%m-%d')}: {booked_summary}")
+
+                new_notes = st.text_area("Notes", value=selected_row["notes"])
+                save_app_btn = st.form_submit_button("Save Application Changes", type="primary")
+
+            if save_app_btn:
+                fresh_apps = load_csv(APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+                mask = fresh_apps["application_id"].str.strip() == selected_app_id
+                if not mask.any():
+                    st.error("Application no longer exists.")
+                    st.stop()
+
+                row_idx = fresh_apps.index[mask][0]
+                latest_status = fresh_apps.at[row_idx, "status"].strip().lower()
+                if not is_valid_status_transition(latest_status, new_status):
+                    st.error(
+                        f"Invalid transition from `{latest_status}` to `{new_status}`. "
+                        "Follow: submitted → under_review → shortlisted / rejected → interview_scheduled → hired / rejected."
+                    )
+                    st.stop()
+
+                final_interview_val = fresh_apps.at[row_idx, "interview_date"].strip()
+                if new_status in SLOT_HOLDING_STATUSES:
+                    slot_str = f"{sched_date.strftime('%Y-%m-%d')} {sched_time}"
+                    conflict = find_slot_conflict(fresh_apps, slot_str, exclude_app_id=selected_app_id)
+                    if conflict:
+                        st.error(
+                            f"Slot **{slot_str}** is already booked for **{conflict['application_id']}** "
+                            f"({conflict['candidate_name']}). Choose a different date or time slot."
+                        )
+                        st.stop()
+                    final_interview_val = slot_str
+
+                fresh_apps.at[row_idx, "status"] = new_status
+                fresh_apps.at[row_idx, "interview_date"] = final_interview_val
+                fresh_apps.at[row_idx, "notes"] = new_notes.strip()
+                save_csv(fresh_apps, APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+                if new_status == "interview_scheduled":
+                    _notify_hr_slack_if_configured(
+                        f":calendar: Interview scheduled for *{selected_app_id}* "
+                        f"({fresh_apps.at[row_idx, 'candidate_name']}) at `{final_interview_val}` "
+                        f"by `{admin_user['username']}`."
+                    )
+                st.session_state["admin_flash"] = (
+                    "success",
+                    f"Updated **{selected_app_id}** to `{new_status}`"
+                    + (f" (interview slot: **{final_interview_val}**)." if new_status in SLOT_HOLDING_STATUSES else "."),
+                )
+                st.rerun()
+
+        email_logs_df = load_csv(EMAIL_LOGS_PATH, EMAIL_LOGS_COLUMNS)
+        with st.expander(f"Sent Email Notifications Log ({len(email_logs_df)})"):
+            if email_logs_df.empty:
+                st.caption("No applicant emails have been dispatched yet.")
+            else:
+                st.dataframe(
+                    email_logs_df[["email_id", "application_id", "to_email", "subject", "delivery_status", "sent_at"]],
+                    width="stretch",
+                    hide_index=True,
+                )
+
+    # --- Tab 2: Manage Vacancies (Separated Open & Closed) ---
+    with tab_vacancies:
+        open_vac_df = eval_vacancies_df[eval_vacancies_df["computed_status"] == "open"][
+            ["role_id", "role", "status", "closes", "computed_status", "reason"]
+        ].copy()
+        closed_vac_df = eval_vacancies_df[eval_vacancies_df["computed_status"] == "closed"][
+            ["role_id", "role", "status", "closes", "computed_status", "reason"]
+        ].copy()
+
+        st.subheader(f"Open Vacancies ({len(open_vac_df)})")
+        if open_vac_df.empty:
+            st.info("No currently open vacancies.")
+        else:
+            st.dataframe(open_vac_df, width="stretch", hide_index=True)
+
+        st.subheader(f"Closed Vacancies ({len(closed_vac_df)})")
+        if closed_vac_df.empty:
+            st.info("No closed vacancies.")
+        else:
+            st.dataframe(closed_vac_df, width="stretch", hide_index=True)
+
+        st.divider()
+        col_edit, col_add = st.columns(2)
+
+        with col_edit:
+            st.markdown("#### Edit Existing Vacancy")
+            if eval_vacancies_df.empty:
+                st.info("No vacancies to edit.")
+            else:
+                role_choices = eval_vacancies_df["role"].tolist()
+                selected_role_raw = st.selectbox(
+                    "Select Vacancy Role",
+                    role_choices,
+                    format_func=lambda r: (
+                        f"{eval_vacancies_df.loc[eval_vacancies_df['role'] == r, 'role_id'].iloc[0]} — {r}"
+                    ),
+                    key="admin_edit_vacancy_role",
+                )
+                vac_row = eval_vacancies_df[eval_vacancies_df["role"] == selected_role_raw].iloc[0]
+                curr_vac_status = vac_row["status"].strip().lower()
+                vac_status_idx = 0 if curr_vac_status == "open" else 1
+
+                with st.form(f"admin_edit_vacancy_form_{selected_role_raw}"):
+                    st.caption(f"Role ID: `{vac_row['role_id'].strip()}`")
+                    updated_status = st.selectbox("Status", ["open", "closed"], index=vac_status_idx)
+                    updated_closes = st.text_input(
+                        "Closes / Status Text",
+                        value=vac_row["closes"].strip(),
+                        placeholder="e.g., 20 December or filled on 10 November",
+                    )
+                    updated_jd = st.text_area(
+                        "Detailed Job Description",
+                        value=vac_row["description"].strip(),
+                        height=150,
+                    )
+                    save_vac_btn = st.form_submit_button("Update Vacancy", type="primary")
+
+                if save_vac_btn:
+                    fresh_vac = load_csv(VACANCIES_PATH, VACANCIES_COLUMNS)
+                    mask = fresh_vac["role"] == selected_role_raw
+                    if mask.any():
+                        row_idx = fresh_vac.index[mask][0]
+                        fresh_vac.at[row_idx, "role"] = fresh_vac.at[row_idx, "role"].strip()
+                        fresh_vac.at[row_idx, "status"] = updated_status
+                        fresh_vac.at[row_idx, "closes"] = updated_closes.strip()
+                        fresh_vac.at[row_idx, "description"] = (
+                            updated_jd.strip() or _default_jd_for_role(selected_role_raw)
+                        )
+                        save_csv(fresh_vac, VACANCIES_PATH, VACANCIES_COLUMNS)
+                        st.session_state["admin_flash"] = (
+                            "success",
+                            f"Vacancy **{selected_role_raw.strip()}** (`{vac_row['role_id'].strip()}`) updated.",
+                        )
+                        st.rerun()
+
+        with col_add:
+            st.markdown("#### Add New Vacancy")
+            with st.form("admin_add_vacancy_form", clear_on_submit=True):
+                new_role = st.text_input("Role Title *", placeholder="e.g., Backend Engineer")
+                new_vac_status = st.selectbox("Initial Status", ["open", "closed"])
+                new_closes = st.text_input(
+                    "Closes / Reason Text *",
+                    placeholder="e.g., 20 December",
+                )
+                new_jd = st.text_area(
+                    "Detailed Job Description",
+                    placeholder="Role Overview: ...\nKey Responsibilities: ...\nRequired Skills: Python, SQL, REST APIs",
+                    height=150,
+                )
+                add_vac_btn = st.form_submit_button("Add Vacancy", type="primary")
+
+            if add_vac_btn:
+                cleaned_role = new_role.strip()
+                cleaned_closes = new_closes.strip()
+                if not cleaned_role:
+                    st.error("Role Title is required.")
+                else:
+                    fresh_vac = load_csv(VACANCIES_PATH, VACANCIES_COLUMNS)
+                    existing_roles_lower = {r.strip().lower() for r in fresh_vac["role"]}
+                    if cleaned_role.lower() in existing_roles_lower:
+                        st.error(f"Role '{cleaned_role}' already exists.")
+                    else:
+                        assigned_role_id = next_role_id(fresh_vac)
+                        new_row = pd.DataFrame(
+                            [
+                                {
+                                    "role_id": assigned_role_id,
+                                    "role": cleaned_role,
+                                    "status": new_vac_status,
+                                    "closes": cleaned_closes,
+                                    "description": new_jd.strip() or _default_jd_for_role(cleaned_role),
+                                }
+                            ]
+                        )
+                        fresh_vac = pd.concat([fresh_vac, new_row], ignore_index=True)
+                        save_csv(fresh_vac, VACANCIES_PATH, VACANCIES_COLUMNS)
+                        st.session_state["admin_flash"] = (
+                            "success",
+                            f"Added new vacancy **{cleaned_role}** (`{assigned_role_id}`).",
+                        )
+                        st.rerun()
+
+    # --- Tab 3: Candidates Directory ---
+    with tab_candidates:
+        st.subheader("Candidates Directory")
+        cand_query = st.text_input(
+            "Search by Candidate Name or Skills",
+            placeholder="e.g., Ayesha, React, SQL...",
+            key="admin_cand_directory_search",
+        ).strip()
+
+        app_counts = (
+            applications_df.assign(_cid=applications_df["candidate_id"].str.strip().str.lower())
+            .groupby("_cid")["application_id"]
+            .count()
+            .to_dict()
+        )
+        best_match_map: dict[str, str] = {}
+        for _, arow in applications_df.iterrows():
+            cid_key = arow["candidate_id"].strip().lower()
+            pct_text = arow["cv_match_pct"].strip()
+            if pct_text:
+                try:
+                    val = float(pct_text)
+                    prev = float(best_match_map[cid_key].rstrip("%")) if cid_key in best_match_map else -1.0
+                    if val > prev:
+                        best_match_map[cid_key] = f"{val:.1f}%"
+                except ValueError:
+                    pass
+
+        dir_df = candidates_df.copy()
+        dir_df["applications_count"] = (
+            dir_df["candidate_id"].str.strip().str.lower().map(app_counts).fillna(0).astype(int)
+        )
+        dir_df["best_cv_match"] = [
+            best_match_map.get(cid.strip().lower(), "—") for cid in dir_df["candidate_id"]
+        ]
+
+        if cand_query:
+            q = cand_query.lower()
+            dir_df = dir_df[
+                dir_df["name"].str.lower().str.contains(q, na=False)
+                | dir_df["skills"].str.lower().str.contains(q, na=False)
+            ]
+
+        st.dataframe(dir_df, width="stretch", hide_index=True)
+
+    # --- Tab 4: Admin Users Management ---
+    with tab_users:
+        st.subheader("Admin Users")
+        users_df = load_csv(ADMIN_USERS_PATH, ADMIN_USERS_COLUMNS)
+        st.dataframe(
+            users_df[["username", "full_name", "created_at"]],
+            width="stretch",
+            hide_index=True,
+        )
+
+        st.markdown("#### Add New Admin User")
+        with st.form("add_admin_user_form", clear_on_submit=True):
+            new_username = st.text_input("Username *", placeholder="e.g., hr_lead")
+            new_full_name = st.text_input("Full Name *", placeholder="e.g., Sara Khan")
+            new_password = st.text_input("Password *", type="password", placeholder="Minimum 6 characters")
+            confirm_password = st.text_input("Confirm Password *", type="password")
+            create_user_btn = st.form_submit_button("Add Admin User", type="primary")
+
+        if create_user_btn:
+            clean_u = new_username.strip()
+            clean_fn = new_full_name.strip()
+            if not clean_u or not clean_fn or not new_password:
+                st.error("Username, Full Name, and Password are required.")
+            elif len(new_password) < 6:
+                st.error("Password must be at least 6 characters.")
+            elif new_password != confirm_password:
+                st.error("Passwords do not match.")
+            else:
+                fresh_users = load_csv(ADMIN_USERS_PATH, ADMIN_USERS_COLUMNS)
+                existing_usernames = {u.strip().lower() for u in fresh_users["username"]}
+                if clean_u.lower() in existing_usernames:
+                    st.error(f"Username '{clean_u}' already exists.")
+                else:
+                    new_user_row = pd.DataFrame(
+                        [
+                            {
+                                "username": clean_u,
+                                "full_name": clean_fn,
+                                "password_hash": hash_password(new_password),
+                                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            }
+                        ]
+                    )
+                    fresh_users = pd.concat([fresh_users, new_user_row], ignore_index=True)
+                    save_csv(fresh_users, ADMIN_USERS_PATH, ADMIN_USERS_COLUMNS)
+                    st.session_state["admin_flash"] = (
+                        "success",
+                        f"Admin user **{clean_u}** created and saved to `admin_users.csv`.",
+                    )
+                    st.rerun()
+
+    # --- Tab 5: Slack & MCP Integration ---
+    with tab_slack_mcp:
+        st.subheader("Slack Socket Mode & MCP Server Integration")
+        st.caption(
+            "Both this app's chatbot and the Slack Socket Mode bot (`slack_bot.py`) execute tools "
+            "through `mcp_server.py` over MCP stdio."
+        )
+
+        load_dotenv(BASE_DIR / ".env")
+        has_gemini = bool(os.getenv("GEMINI_API_KEY", "").strip())
+        has_bot_tok = bool(os.getenv("SLACK_BOT_TOKEN", "").strip())
+        has_app_tok = bool(os.getenv("SLACK_APP_TOKEN", "").strip())
+        hr_channel_id = os.getenv("SLACK_HR_CHANNEL_ID", "").strip()
+        bot_running, bot_pid = get_slack_bot_status()
+
+        c_env1, c_env2, c_env3, c_env4 = st.columns(4)
+        c_env1.metric("GEMINI_API_KEY", "Set" if has_gemini else "Missing")
+        c_env2.metric("SLACK_BOT_TOKEN", "Set" if has_bot_tok else "Missing")
+        c_env3.metric("SLACK_APP_TOKEN", "Set" if has_app_tok else "Missing")
+        c_env4.metric("Socket Mode Bot", f"Running ({bot_pid})" if bot_running else "Stopped")
+
+        if not (has_bot_tok and has_app_tok):
+            st.warning(
+                "Add `SLACK_BOT_TOKEN` (`xoxb-...`) and `SLACK_APP_TOKEN` (`xapp-...`) to `.env` "
+                "using `.env.example`, then click **Start Socket Mode Bot**. See `MCP_README.md` for details."
+            )
+
+        b_start, b_stop, b_tools = st.columns(3)
+        with b_start:
+            if st.button("Start Socket Mode Bot", type="primary", key="start_slack_bot_btn"):
+                ok, msg = start_slack_socket_bot()
+                st.session_state["admin_flash"] = ("success" if ok else "error", msg)
+                st.rerun()
+        with b_stop:
+            if st.button("Stop Socket Mode Bot", key="stop_slack_bot_btn"):
+                ok, msg = stop_slack_socket_bot()
+                st.session_state["admin_flash"] = ("info" if ok else "error", msg)
+                st.rerun()
+        with b_tools:
+            if st.button("Inspect MCP Server Tools", key="inspect_mcp_tools_btn"):
+                try:
+                    st.session_state["mcp_tools_snapshot"] = mcp_client_bridge.list_mcp_tools()
+                except Exception as exc:
+                    st.error(f"Failed to query mcp_server.py: {exc}")
+
+        tools_snapshot = st.session_state.get("mcp_tools_snapshot")
+        if tools_snapshot:
+            st.markdown("#### Live MCP Server Tools (`mcp_server.py`)")
+            st.dataframe(
+                pd.DataFrame(
+                    [{"tool": t["name"], "description": t["description"]} for t in tools_snapshot]
+                ),
+                width="stretch",
+                hide_index=True,
+            )
+
+        st.divider()
+        default_rd_channel = get_recruitment_desk_channel_id() or hr_channel_id
+        st.markdown("#### `#recruitment-desk` Applied Candidates Channel")
+        st.caption(
+            f"Primary Slack conversation channel ID: `{default_rd_channel or 'Not resolved'}` "
+            "(only applied candidates are invited and authorized to manage their own applications)."
+        )
+        if st.button("Sync Applied Candidates to #recruitment-desk", key="sync_slack_candidates_btn"):
+            st.session_state["slack_invite_sync_results"] = sync_applied_candidates_to_recruitment_desk()
+
+        sync_results = st.session_state.get("slack_invite_sync_results")
+        if sync_results:
+            st.dataframe(pd.DataFrame(sync_results), width="stretch", hide_index=True)
+
+        st.divider()
+        col_msg, col_ch = st.columns([2, 1])
+        with col_msg:
+            st.markdown("#### Send Message to Slack via MCP")
+            with st.form("admin_send_slack_form", clear_on_submit=True):
+                target_channel = st.text_input(
+                    "Slack Channel ID *",
+                    value=default_rd_channel,
+                    placeholder="e.g., C0CB4M44A8L",
+                )
+                slack_text = st.text_area(
+                    "Message *",
+                    placeholder="Announcement from Recruitment Desk Admin...",
+                )
+                send_slack_btn = st.form_submit_button("Send via MCP `post_slack_message`", type="primary")
+
+            if send_slack_btn:
+                res = mcp_client_bridge.call_mcp_tool(
+                    "post_slack_message", {"channel": target_channel, "text": slack_text}
+                )
+                if "error" in res:
+                    st.error(res["error"])
+                else:
+                    st.success(f"Sent message to `{res.get('channel')}` (ts: `{res.get('ts')}`).")
+
+        with col_ch:
+            st.markdown("#### Slack Channels")
+            if st.button("List Slack Channels via MCP", key="list_slack_channels_btn"):
+                ch_res = mcp_client_bridge.call_mcp_tool("list_slack_channels", {})
+                if "error" in ch_res:
+                    st.error(ch_res["error"])
+                else:
+                    st.session_state["slack_channels_cache"] = ch_res.get("channels", [])
+            if st.session_state.get("slack_channels_cache"):
+                st.dataframe(
+                    pd.DataFrame(st.session_state["slack_channels_cache"]),
+                    width="stretch",
+                    hide_index=True,
+                )
+
+        st.markdown("#### Recent Slack Bot Conversations (`slack_activity.csv`)")
+        if SLACK_ACTIVITY_PATH.exists() and SLACK_ACTIVITY_PATH.stat().st_size > 0:
+            act_df = pd.read_csv(SLACK_ACTIVITY_PATH, dtype=str, keep_default_na=False)
+            st.dataframe(act_df.tail(25).iloc[::-1], width="stretch", hide_index=True)
+        else:
+            st.caption("No Slack bot conversations logged yet.")
+
+        if SLACK_LOG_FILE.exists():
+            with st.expander("Slack Socket Mode Worker Log (`slack_bot.log`)"):
+                lines = SLACK_LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]
+                st.code("\n".join(lines) if lines else "(empty)")
+
+
+# ---------------------------------------------------------------------------
+# Main Application Entrypoint
+# ---------------------------------------------------------------------------
+def main() -> None:
+    st.set_page_config(
+        page_title="Recruitment Desk",
+        page_icon="💼",
+        layout="wide",
+    )
+
+    _sync_streamlit_secrets_to_env()
+    ensure_csv_files()
+    eval_today = get_eval_today()
+
+    candidates_df = load_csv(CANDIDATES_PATH, CANDIDATES_COLUMNS)
+    vacancies_df = load_csv(VACANCIES_PATH, VACANCIES_COLUMNS)
+    applications_df = load_csv(APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+    eval_vacancies_df = evaluate_vacancies(vacancies_df, eval_today)
+
+    open_roles_count = int((eval_vacancies_df["computed_status"] == "open").sum())
+    active_apps_count = int(
+        applications_df["status"].str.strip().str.lower().isin(ACTIVE_STATUSES).sum()
+    )
+
+    with st.sidebar:
+        st.header("Recruitment Desk")
+        view_choice = st.sidebar.radio(
+            "Select View",
+            ["Candidate Portal", "Admin Dashboard"],
+        )
+        st.divider()
+        st.caption(f"**Evaluation Date:** {eval_today.strftime('%Y-%m-%d')}")
+        s1, s2 = st.columns(2)
+        s1.metric("Open Roles", open_roles_count)
+        s2.metric("Active Apps", active_apps_count)
+        st.caption("Active Apps: submitted, under review, shortlisted, or interview scheduled.")
+
+        bot_running, _ = get_slack_bot_status()
+        st.caption(f"Slack Socket Mode: **{'Running' if bot_running else 'Stopped'}**")
+        st.caption("MCP Server: `mcp_server.py` (stdio)")
+
+        if st.session_state.get("candidate_user"):
+            st.divider()
+            st.caption(f"Candidate: **{st.session_state['candidate_user']['candidate_id']}**")
+
+        if st.session_state.get("admin_user"):
+            st.divider()
+            st.caption(f"Admin: **{st.session_state['admin_user']['username']}**")
+
+    if view_choice == "Candidate Portal":
+        render_candidate_portal(candidates_df, eval_vacancies_df, applications_df, eval_today)
+    else:
+        render_admin_dashboard(candidates_df, eval_vacancies_df, applications_df, eval_today)
+
+
+if __name__ == "__main__":
+    main()

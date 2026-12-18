@@ -1,0 +1,26 @@
+.env
+.env.*
+!.env.example
+.example.env.example
+.streamlit/secrets.toml
+.venv/
+__pycache__/
+*.py[cod]
+.slack_bot.pid
+slack_bot.log
+*.log
+uploaded_cvs/
+
+# Runtime data, credentials/password hashes, and logs (auto-seeded on startup)
+admin_users.csv
+candidate_users.csv
+candidates.csv
+applications.csv
+vacancies.csv
+email_logs.csv
+withdrawal_requests.csv
+withdrawals.csv
+slack_activity.csv
+slack_sessions.csv
+hr_candidates.csv
+hr_vacancies.csv
