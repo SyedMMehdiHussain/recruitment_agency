@@ -10,6 +10,8 @@ __pycache__/
 slack_bot.log
 *.log
 uploaded_cvs/
+pyproject.toml
+uv.lock
 
 # Runtime data, credentials/password hashes, and logs (auto-seeded on startup)
 admin_users.csv
