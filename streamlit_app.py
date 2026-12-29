@@ -513,6 +513,80 @@ def update_candidate_password(
     return True, "Your password has been updated successfully."
 
 
+def admin_reset_candidate_password(
+    candidate_id: str,
+    admin_username: str,
+    override_email: str = "",
+) -> tuple[bool, str, dict | None]:
+    """Reset a candidate's password to a temporary password and email them."""
+    cid = (candidate_id or "").strip()
+    if not admin_username:
+        return False, "Admin authentication is required.", None
+    if not cid:
+        return False, "Please select a candidate.", None
+
+    cands_df = load_csv(CANDIDATES_PATH, CANDIDATES_COLUMNS)
+    cmatch = cands_df[cands_df["candidate_id"].str.strip().str.lower() == cid.lower()]
+    if cmatch.empty:
+        return False, f"Candidate `{cid}` not found.", None
+
+    crow = cmatch.iloc[0]
+    canon_cid = crow["candidate_id"].strip()
+    cand_name = crow["name"].strip()
+    target_email = (override_email or "").strip() or crow["email"].strip()
+    if not target_email or not EMAIL_REGEX.match(target_email):
+        return False, f"A valid email address is required for candidate `{canon_cid}`.", None
+
+    temp_password = generate_random_password(10)
+    pw_hash = hash_password(temp_password)
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    users_df = load_csv(CANDIDATE_USERS_PATH, CANDIDATE_USERS_COLUMNS)
+    umask = users_df["candidate_id"].str.strip().str.lower() == canon_cid.lower()
+    if umask.any():
+        uidx = users_df.index[umask][0]
+        users_df.at[uidx, "password_hash"] = pw_hash
+        users_df.at[uidx, "email"] = target_email
+    else:
+        users_df = pd.concat(
+            [
+                users_df,
+                pd.DataFrame(
+                    [
+                        {
+                            "candidate_id": canon_cid,
+                            "email": target_email,
+                            "name": cand_name,
+                            "password_hash": pw_hash,
+                            "created_at": now_str,
+                        }
+                    ]
+                ),
+            ],
+            ignore_index=True,
+        )
+    save_csv(users_df, CANDIDATE_USERS_PATH, CANDIDATE_USERS_COLUMNS)
+
+    email_record = send_applicant_email(
+        application_id="ACCT-RESET",
+        candidate_id=canon_cid,
+        candidate_name=cand_name,
+        to_email=target_email,
+        role_id="ACCOUNT",
+        role_title="Candidate Portal",
+        match_pct=0.0,
+        outcome_status="password_reset",
+        generated_password=temp_password,
+        status_note=admin_username,
+    )
+    return (
+        True,
+        f"Temporary password generated for **{cand_name}** (`{canon_cid}`) and email dispatched to "
+        f"`{target_email}` (`{email_record['delivery_status']}`).",
+        {"email_record": email_record, "temp_password": temp_password, "email": target_email, "candidate_id": canon_cid},
+    )
+
+
 def authenticate_admin_with_reason(username: str, password: str) -> tuple[dict | None, str]:
     """Authenticate admin by username & password and return (user_dict, failure_reason)."""
     clean_user = (username or "").strip().lower()
@@ -811,11 +885,22 @@ def ensure_csv_files() -> None:
             {
                 "username": "admin",
                 "full_name": "HR Administrator",
-                "password_hash": hash_password("admin123"),
+                "password_hash": hash_password("admin12345678"),
                 "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             }
         ]
         pd.DataFrame(seed_admin, columns=ADMIN_USERS_COLUMNS).to_csv(ADMIN_USERS_PATH, index=False)
+    else:
+        admin_df = pd.read_csv(ADMIN_USERS_PATH, dtype=str, keep_default_na=False)
+        for col in ADMIN_USERS_COLUMNS:
+            if col not in admin_df.columns:
+                admin_df[col] = ""
+        adm_mask = admin_df["username"].str.strip().str.lower() == "admin"
+        if adm_mask.any():
+            aidx = admin_df.index[adm_mask][0]
+            if verify_password("admin123", admin_df.at[aidx, "password_hash"].strip()):
+                admin_df.at[aidx, "password_hash"] = hash_password("admin12345678")
+                admin_df[ADMIN_USERS_COLUMNS].to_csv(ADMIN_USERS_PATH, index=False)
 
     _migrate_vacancies_schema()
     _migrate_columns(CANDIDATES_PATH, CANDIDATES_COLUMNS)
@@ -979,6 +1064,7 @@ def send_applicant_email(
     missing_terms: list[str] | None = None,
     generated_password: str = "",
     status_note: str = "",
+    account_created: bool = False,
 ) -> dict:
     """Dispatch an applicant decision email via SMTP if configured, and always log to email_logs.csv."""
     load_dotenv()
@@ -989,10 +1075,27 @@ def send_applicant_email(
             f"- Candidate ID: {candidate_id}\n"
             f"- Login Email: {to_email}\n"
             f"- Temporary Password: {generated_password}\n"
-            "You can change your password anytime after logging in via the Candidate Portal -> Account & Password tab.\n"
+            "Please sign in on the Candidate Portal and update your password under Account & Password.\n"
+        )
+    elif account_created:
+        creds_block = (
+            "\nCandidate Portal Account:\n"
+            f"- Candidate ID: {candidate_id}\n"
+            f"- Login Email: {to_email}\n"
+            "Use the password you created during registration to sign in. "
+            "You can change your password anytime after logging in under Account & Password.\n"
         )
 
-    if outcome_status == "withdrawal_approved":
+    if outcome_status == "password_reset":
+        subject = f"[Recruitment Desk] Password Reset for Your Candidate Account ({candidate_id})"
+        body = (
+            f"Dear {candidate_name},\n\n"
+            "An HR administrator has reset the password for your Recruitment Desk Candidate Portal account.\n"
+            f"{creds_block}\n"
+            "If you did not request this reset, please contact HR immediately.\n\n"
+            "Best regards,\nRecruitment Desk"
+        )
+    elif outcome_status == "withdrawal_approved":
         subject = f"[{role_id}] Withdrawal Approved for {role_title} ({application_id})"
         body = (
             f"Dear {candidate_name},\n\n"
@@ -1999,9 +2102,8 @@ def _render_candidate_login_tab() -> None:
             st.error(err_reason)
 
     st.info(
-        "New here? Switch to **Apply for a Role** to submit an application and receive a randomly "
-        "generated password. Existing seeded candidates (e.g., `bilal.ahmed@example.com`) can sign in "
-        "with default demo password `cand123`."
+        "New here? Switch to **Apply for a Role** to submit an application and set your password once. "
+        "Forgot your password? Contact HR/Admin to send a password reset email from the Admin Dashboard."
     )
 
 
@@ -2010,31 +2112,29 @@ def _render_apply_tab(
     eval_today: pd.Timestamp,
     logged_in_candidate: dict | None = None,
 ) -> None:
-    """Render Apply for a Role with autofilled candidate_id, required email, optional CV, and password generation."""
+    """Render Apply for a Role with autofilled candidate_id, required email, optional CV, and one-time password setup."""
     today_str = eval_today.strftime("%Y-%m-%d")
     open_roles = get_open_roles(eval_vacancies_df)
 
     st.subheader("Submit an Application")
     st.caption(
-        f"Your Candidate ID is autofilled automatically. Uploading a CV is optional—if attached, it is "
-        f"screened automatically (> {CV_SHORTLIST_THRESHOLD:.0f}% **shortlisted** with interview slot; "
-        f"<= {CV_SHORTLIST_THRESHOLD:.0f}% **rejected**). If omitted, an email is sent asking you to upload your CV."
+        f"Your Candidate ID is autofilled automatically. New applicants create a password once during application. "
+        f"Uploading a CV is optional—if attached, it is screened automatically (> {CV_SHORTLIST_THRESHOLD:.0f}% "
+        f"**shortlisted** with interview slot; <= {CV_SHORTLIST_THRESHOLD:.0f}% **rejected**)."
     )
 
     new_creds = st.session_state.pop("new_candidate_credentials", None)
     if new_creds:
         with st.container(border=True):
-            st.success("Your Candidate Login Credentials — Please save your generated password below:")
+            st.success("Your Candidate Account Is Ready — Save Your Credentials Below:")
             st.markdown(
                 f"- **Candidate ID (Autofilled):** `{new_creds['candidate_id']}`\n"
                 f"- **Email (Login ID):** `{new_creds['email']}`\n"
-                f"- **Generated Password:** `{new_creds['password']}`"
+                f"- **Password:** `{new_creds['password']}`"
             )
-            st.code(new_creds["password"], language=None)
             st.info(
-                "Where your password went: It is stored securely as a cryptographic hash in `candidate_users.csv` "
-                "and included in your confirmation email (logged in `email_logs.csv`). "
-                "You can sign in under **Candidate Login** and **change this password anytime** in the **Account & Password** tab."
+                "Where your password is stored: It is saved securely as a cryptographic hash in `candidate_users.csv`. "
+                "Sign in anytime under **Candidate Login** — and if you ever want to update it, use the **Account & Password** tab after logging in."
             )
 
     last_email = st.session_state.pop("last_email_preview", None)
@@ -2061,12 +2161,28 @@ def _render_apply_tab(
         if logged_in_candidate:
             name_input = logged_in_candidate["name"]
             email_input = logged_in_candidate["email"]
+            chosen_password = ""
+            confirm_chosen_password = ""
         else:
             c1, c2 = st.columns(2)
             with c1:
                 name_input = st.text_input("Full Name *", placeholder="Enter your full name")
             with c2:
                 email_input = st.text_input("Email Address *", placeholder="you@example.com")
+            p1, p2 = st.columns(2)
+            with p1:
+                chosen_password = st.text_input(
+                    "Create Password *",
+                    type="password",
+                    placeholder="Minimum 6 characters (created once)",
+                    help="Used to sign in to your Candidate Portal; you can change it anytime after login.",
+                )
+            with p2:
+                confirm_chosen_password = st.text_input(
+                    "Confirm Password *",
+                    type="password",
+                    placeholder="Re-enter your password",
+                )
 
         uploaded_cv = st.file_uploader(
             "Upload CV (PDF, DOCX, or TXT — Optional)",
@@ -2112,6 +2228,12 @@ def _render_apply_tab(
 
     fresh_cand_users = load_csv(CANDIDATE_USERS_PATH, CANDIDATE_USERS_COLUMNS)
     if not logged_in_candidate:
+        if not chosen_password or len(chosen_password) < 6:
+            st.error("Please create a password of at least 6 characters.")
+            return
+        if chosen_password != confirm_chosen_password:
+            st.error("Password and Confirm Password do not match.")
+            return
         existing_acct = fresh_cand_users[
             fresh_cand_users["email"].str.strip().str.lower() == clean_email.lower()
         ]
@@ -2131,10 +2253,10 @@ def _render_apply_tab(
 
     if logged_in_candidate:
         final_cand_id = logged_in_candidate["candidate_id"]
-        generated_password = ""
+        created_password = ""
     else:
         final_cand_id = next_candidate_id(fresh_candidates, fresh_applications)
-        generated_password = generate_random_password(10)
+        created_password = chosen_password
 
     final_app_id = next_application_id(fresh_applications)
 
@@ -2212,7 +2334,7 @@ def _render_apply_tab(
                     "candidate_id": final_cand_id,
                     "email": clean_email,
                     "name": clean_name,
-                    "password_hash": hash_password(generated_password),
+                    "password_hash": hash_password(created_password),
                     "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 }
             ]
@@ -2222,7 +2344,7 @@ def _render_apply_tab(
         st.session_state["new_candidate_credentials"] = {
             "candidate_id": final_cand_id,
             "email": clean_email,
-            "password": generated_password,
+            "password": created_password,
         }
 
     new_app_row = pd.DataFrame(
@@ -2257,7 +2379,7 @@ def _render_apply_tab(
         outcome_status=email_outcome,
         interview_slot=assigned_slot,
         missing_terms=missing_terms,
-        generated_password=generated_password,
+        account_created=bool(created_password),
     )
     st.session_state["last_email_preview"] = email_record
     st.session_state.pop("preselected_apply_role", None)
@@ -2974,8 +3096,8 @@ def render_candidate_portal(
     else:
         st.title("Candidate Portal")
         st.caption(
-            "Sign in with your email and generated password, browse open positions, "
-            "or apply for a role to receive your candidate login credentials."
+            "Sign in with your email and password, browse open positions, "
+            "or apply for a role to set up your candidate account."
         )
         show_flash("candidate_flash")
 
@@ -3015,8 +3137,6 @@ def _render_admin_login() -> None:
             st.rerun()
         else:
             st.error(err_reason)
-
-    st.info("Default seeded admin account: username `admin`, password `admin123` (add new users in the Admin Users tab).")
 
 
 def render_admin_dashboard(
@@ -3454,6 +3574,59 @@ def render_admin_dashboard(
             ]
 
         st.dataframe(dir_df, width="stretch", hide_index=True)
+
+        st.divider()
+        st.markdown("#### Forgot Password — Reset & Email Candidate")
+        st.caption(
+            "If a candidate forgot their password, generate a temporary password and email it to them "
+            "(dispatched via SMTP when configured and logged in `email_logs.csv`)."
+        )
+        reset_preview = st.session_state.pop("admin_pw_reset_preview", None)
+        if reset_preview:
+            er = reset_preview["email_record"]
+            with st.expander(
+                f"Password Reset Email ({er['delivery_status']}) — Temporary Password: {reset_preview['temp_password']}",
+                expanded=True,
+            ):
+                st.markdown(
+                    f"- **Candidate ID:** `{reset_preview['candidate_id']}`\n"
+                    f"- **To:** `{er['to_email']}`\n"
+                    f"- **Temporary Password:** `{reset_preview['temp_password']}`"
+                )
+                st.text(er["body"])
+
+        if not candidates_df.empty:
+            cand_id_choices = candidates_df["candidate_id"].tolist()
+            sel_reset_cid = st.selectbox(
+                "Select Candidate for Password Reset",
+                cand_id_choices,
+                format_func=lambda cid: (
+                    f"{cid} — {candidates_df.loc[candidates_df['candidate_id'] == cid, 'name'].iloc[0]} "
+                    f"({candidates_df.loc[candidates_df['candidate_id'] == cid, 'email'].iloc[0]})"
+                ),
+                key="admin_reset_pw_cid",
+            )
+            default_reset_email = candidates_df.loc[
+                candidates_df["candidate_id"] == sel_reset_cid, "email"
+            ].iloc[0]
+            with st.form("admin_reset_cand_pw_form"):
+                reset_email_input = st.text_input(
+                    "Recipient Email *",
+                    value=default_reset_email,
+                    key=f"admin_reset_pw_email_{sel_reset_cid}",
+                )
+                send_reset_btn = st.form_submit_button("Generate Temporary Password & Send Email", type="primary")
+
+            if send_reset_btn:
+                ok_r, msg_r, payload_r = admin_reset_candidate_password(
+                    sel_reset_cid, admin_user["username"], override_email=reset_email_input
+                )
+                if ok_r:
+                    st.session_state["admin_pw_reset_preview"] = payload_r
+                    st.session_state["admin_flash"] = ("success", msg_r)
+                    st.rerun()
+                else:
+                    st.error(msg_r)
 
     # --- Tab 4: Admin Users Management ---
     with tab_users:
