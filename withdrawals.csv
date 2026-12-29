@@ -1,0 +1,7 @@
+application_id,candidate_id,candidate_name,role_applied,reason,time
+APP-1001,C-001,Ayesha Khan,React developer,User requested withdrawal,2026-12-03T19:11:46
+APP-1014,C-012,Ahmad Khan,CEO,Candidate requested withdrawal.,2026-12-04T05:39:02
+APP-1015,C-001,Mehak,React developer,Candidate requested withdrawal.,2026-12-04T06:42:34
+APP-1016,C-001,Rahmeen,React developer,Candidate requested withdrawal.,2026-12-04T06:42:34
+APP-1016,C-016,Ali Khan,HR officer,no longer interested,2026-12-24T06:23:35
+APP-1013,C-013,Mehak Rafiq,Data Scientist,no longer interested - APP-1013 and APP-1017,2026-12-24T06:31:03

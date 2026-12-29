@@ -483,6 +483,36 @@ def authenticate_candidate(email: str, password: str) -> dict | None:
     return user_info
 
 
+def update_candidate_password(
+    candidate_id: str,
+    current_password: str,
+    new_password: str,
+) -> tuple[bool, str]:
+    """Verify current_password and update the candidate's hashed password in candidate_users.csv."""
+    cid = (candidate_id or "").strip()
+    if not cid:
+        return False, "Missing candidate ID."
+    if not current_password or not new_password:
+        return False, "Current password and new password are required."
+    if len(new_password) < 6:
+        return False, "New password must be at least 6 characters long."
+    if new_password == current_password:
+        return False, "New password must be different from your current password."
+
+    users_df = load_csv(CANDIDATE_USERS_PATH, CANDIDATE_USERS_COLUMNS)
+    mask = users_df["candidate_id"].str.strip().str.lower() == cid.lower()
+    if not mask.any():
+        return False, f"Candidate account `{cid}` was not found."
+
+    idx = users_df.index[mask][0]
+    if not verify_password(current_password, users_df.at[idx, "password_hash"].strip()):
+        return False, "Current password is incorrect."
+
+    users_df.at[idx, "password_hash"] = hash_password(new_password)
+    save_csv(users_df, CANDIDATE_USERS_PATH, CANDIDATE_USERS_COLUMNS)
+    return True, "Your password has been updated successfully."
+
+
 def authenticate_admin_with_reason(username: str, password: str) -> tuple[dict | None, str]:
     """Authenticate admin by username & password and return (user_dict, failure_reason)."""
     clean_user = (username or "").strip().lower()
@@ -525,11 +555,11 @@ def _max_trailing_number(series: pd.Series, default: int = 0) -> int:
 
 
 def next_candidate_id(candidates_df: pd.DataFrame, applications_df: pd.DataFrame | None = None) -> str:
-    """Generate the next collision-free sequential candidate ID (e.g., CAND-011)."""
+    """Generate the next collision-free sequential candidate ID (e.g., C-011)."""
     max_num = _max_trailing_number(candidates_df["candidate_id"], default=0)
     if applications_df is not None and not applications_df.empty:
         max_num = max(max_num, _max_trailing_number(applications_df["candidate_id"], default=0))
-    return f"CAND-{max_num + 1:03d}"
+    return f"C-{max_num + 1:03d}"
 
 
 def next_application_id(applications_df: pd.DataFrame) -> str:
@@ -561,6 +591,44 @@ def next_email_id(emails_df: pd.DataFrame) -> str:
 # ---------------------------------------------------------------------------
 # CSV Persistence & Schema Migration Helpers
 # ---------------------------------------------------------------------------
+def _normalize_candidate_id_value(raw_cid: str) -> str:
+    """Normalize legacy CAND-### IDs cleanly to C-###."""
+    text = (raw_cid or "").strip()
+    if not text:
+        return ""
+    match = re.match(r"^(?:cand|c)-(\d+)$", text, flags=re.IGNORECASE)
+    if match:
+        return f"C-{int(match.group(1)):03d}"
+    return text
+
+
+def _migrate_candidate_id_prefixes() -> None:
+    """Ensure all CSVs consistently use C-### candidate IDs instead of CAND-###."""
+    csv_targets = [
+        (CANDIDATES_PATH, CANDIDATES_COLUMNS),
+        (APPLICATIONS_PATH, APPLICATIONS_COLUMNS),
+        (CANDIDATE_USERS_PATH, CANDIDATE_USERS_COLUMNS),
+        (WITHDRAWAL_REQUESTS_PATH, WITHDRAWAL_REQUESTS_COLUMNS),
+        (WITHDRAWALS_PATH, ["application_id", "candidate_id", "candidate_name", "role_applied", "reason", "time"]),
+        (EMAIL_LOGS_PATH, EMAIL_LOGS_COLUMNS),
+        (SLACK_ACTIVITY_PATH, SLACK_ACTIVITY_COLUMNS),
+        (SLACK_SESSIONS_PATH, SLACK_SESSIONS_COLUMNS),
+    ]
+    for path, cols in csv_targets:
+        if not path.exists() or path.stat().st_size == 0:
+            continue
+        df = pd.read_csv(path, dtype=str, keep_default_na=False)
+        for col in cols:
+            if col not in df.columns:
+                df[col] = ""
+        if "candidate_id" not in df.columns or df.empty:
+            continue
+        updated = [_normalize_candidate_id_value(val) for val in df["candidate_id"]]
+        if updated != df["candidate_id"].tolist():
+            df["candidate_id"] = updated
+            df[cols].to_csv(path, index=False)
+
+
 def _migrate_vacancies_schema() -> None:
     """Backfill role_id and description onto existing vacancies.csv rows if missing."""
     df = pd.read_csv(VACANCIES_PATH, dtype=str, keep_default_na=False)
@@ -752,6 +820,7 @@ def ensure_csv_files() -> None:
     _migrate_vacancies_schema()
     _migrate_columns(CANDIDATES_PATH, CANDIDATES_COLUMNS)
     _migrate_columns(APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+    _migrate_candidate_id_prefixes()
     _migrate_candidate_emails_and_accounts()
 
 
@@ -909,20 +978,41 @@ def send_applicant_email(
     interview_slot: str = "",
     missing_terms: list[str] | None = None,
     generated_password: str = "",
+    status_note: str = "",
 ) -> dict:
     """Dispatch an applicant decision email via SMTP if configured, and always log to email_logs.csv."""
     load_dotenv()
     creds_block = ""
     if generated_password:
         creds_block = (
-            "\nCandidate Portal & Slack (#recruitment-desk) Login Credentials:\n"
+            "\nCandidate Portal Login Credentials:\n"
             f"- Candidate ID: {candidate_id}\n"
             f"- Login Email: {to_email}\n"
-            f"- Password: {generated_password}\n"
-            f"(In Slack #recruitment-desk, type: login {to_email} {generated_password})\n"
+            f"- Temporary Password: {generated_password}\n"
+            "You can change your password anytime after logging in via the Candidate Portal -> Account & Password tab.\n"
         )
 
-    if outcome_status == "cv_pending":
+    if outcome_status == "withdrawal_approved":
+        subject = f"[{role_id}] Withdrawal Approved for {role_title} ({application_id})"
+        body = (
+            f"Dear {candidate_name},\n\n"
+            f"Your withdrawal request for {role_title} ({role_id}, Application {application_id}) "
+            "has been approved by HR/Admin.\n"
+            f"Your application status is now updated to 'withdrawn'"
+            + (f" (Reason: {status_note}).\n\n" if status_note else ".\n\n")
+            + "Thank you for your interest, and we wish you all the best.\n\nBest regards,\nRecruitment Desk"
+        )
+    elif outcome_status == "withdrawal_rejected":
+        subject = f"[{role_id}] Withdrawal Request Declined for {role_title} ({application_id})"
+        body = (
+            f"Dear {candidate_name},\n\n"
+            f"Your withdrawal request for {role_title} ({role_id}, Application {application_id}) "
+            "was reviewed and declined by HR/Admin.\n"
+            f"Your application remains active (current status: {status_note or 'active'}).\n\n"
+            "Please sign in to the Candidate Portal or message #recruitment-desk if you have any questions.\n\n"
+            "Best regards,\nRecruitment Desk"
+        )
+    elif outcome_status == "cv_pending":
         subject = f"[{role_id}] Application Received — Please Upload Your CV for {role_title} ({application_id})"
         body = (
             f"Dear {candidate_name},\n\n"
@@ -1293,6 +1383,20 @@ def review_withdrawal_request(request_id: str, approve: bool, admin_username: st
         return False, f"Application {aid} not found."
 
     app_idx = apps_df.index[app_mask][0]
+    cid = apps_df.at[app_idx, "candidate_id"].strip()
+    cand_name = apps_df.at[app_idx, "candidate_name"].strip()
+    role_applied = apps_df.at[app_idx, "role_applied"].strip()
+    to_email = apps_df.at[app_idx, "email"].strip()
+    if not to_email:
+        cands_df = load_csv(CANDIDATES_PATH, CANDIDATES_COLUMNS)
+        chit = cands_df[cands_df["candidate_id"].str.strip().str.lower() == cid.lower()]
+        if not chit.empty:
+            to_email = chit.iloc[0]["email"].strip()
+
+    vac_df = load_csv(VACANCIES_PATH, VACANCIES_COLUMNS)
+    vhit = vac_df[vac_df["role"].str.strip().str.lower() == role_applied.lower()]
+    role_id = vhit.iloc[0]["role_id"].strip() if not vhit.empty and "role_id" in vhit.columns else "JOB-000"
+    cand_payload = {"candidate_id": cid, "name": cand_name, "email": to_email}
 
     if approve:
         apps_df.at[app_idx, "status"] = "withdrawn"
@@ -1316,9 +1420,9 @@ def review_withdrawal_request(request_id: str, approve: bool, admin_username: st
             writer.writerow(
                 {
                     "application_id": aid,
-                    "candidate_id": apps_df.at[app_idx, "candidate_id"].strip(),
-                    "candidate_name": apps_df.at[app_idx, "candidate_name"].strip(),
-                    "role_applied": apps_df.at[app_idx, "role_applied"].strip(),
+                    "candidate_id": cid,
+                    "candidate_name": cand_name,
+                    "role_applied": role_applied,
                     "reason": reason,
                     "time": now_str,
                 }
@@ -1327,7 +1431,31 @@ def review_withdrawal_request(request_id: str, approve: bool, admin_username: st
             f":white_check_mark: Withdrawal request *{request_id}* for `{aid}` "
             f"approved by `{admin_username}`."
         )
-        return True, f"Approved withdrawal request **{request_id}** for **{aid}**."
+        if to_email:
+            send_applicant_email(
+                application_id=aid,
+                candidate_id=cid,
+                candidate_name=cand_name,
+                to_email=to_email,
+                role_id=role_id,
+                role_title=role_applied,
+                match_pct=0.0,
+                outcome_status="withdrawal_approved",
+                status_note=reason,
+            )
+        notify_candidate_task_completion(
+            cand_payload,
+            f"Withdrawal Approved: Your withdrawal request **{request_id}** for **{aid}** ({role_applied}) "
+            f"was approved by admin (`{admin_username}`). Your application status is now `withdrawn`.",
+            tool_names=["review_withdrawal_request"],
+            source="admin_review",
+            prefix_task_completed=False,
+        )
+        return (
+            True,
+            f"Approved withdrawal request **{request_id}** for **{aid}** "
+            "(candidate notified via email, Slack `#recruitment-desk`, and Portal Chat).",
+        )
 
     apps_df.at[app_idx, "notes"] = append_note(
         apps_df.at[app_idx, "notes"],
@@ -1342,7 +1470,32 @@ def review_withdrawal_request(request_id: str, approve: bool, admin_username: st
     _notify_hr_slack_if_configured(
         f":x: Withdrawal request *{request_id}* for `{aid}` rejected by `{admin_username}`."
     )
-    return True, f"Rejected withdrawal request **{request_id}**; **{aid}** remains `{apps_df.at[app_idx, 'status']}`."
+    current_app_status = apps_df.at[app_idx, "status"].strip()
+    if to_email:
+        send_applicant_email(
+            application_id=aid,
+            candidate_id=cid,
+            candidate_name=cand_name,
+            to_email=to_email,
+            role_id=role_id,
+            role_title=role_applied,
+            match_pct=0.0,
+            outcome_status="withdrawal_rejected",
+            status_note=current_app_status,
+        )
+    notify_candidate_task_completion(
+        cand_payload,
+        f"Withdrawal Declined: Your withdrawal request **{request_id}** for **{aid}** ({role_applied}) "
+        f"was rejected by admin (`{admin_username}`). Your application remains `{current_app_status}`.",
+        tool_names=["review_withdrawal_request"],
+        source="admin_review",
+        prefix_task_completed=False,
+    )
+    return (
+        True,
+        f"Rejected withdrawal request **{request_id}**; **{aid}** remains `{current_app_status}` "
+        "(candidate notified via email, Slack `#recruitment-desk`, and Portal Chat).",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1651,15 +1804,16 @@ def notify_candidate_task_completion(
     completion_message: str,
     tool_names: list[str] | None = None,
     source: str = "chatbot",
+    prefix_task_completed: bool = True,
 ) -> None:
-    """Ensure a confirmed task completion message is delivered to BOTH Slack #recruitment-desk and Chat Bot."""
+    """Ensure a confirmed task completion or decision notification reaches Slack #recruitment-desk and Chat Bot."""
     my_cid = (candidate_user.get("candidate_id") or "").strip()
     my_name = (candidate_user.get("name") or "").strip()
     my_email = (candidate_user.get("email") or "").strip()
     clean_msg = (completion_message or "").strip()
     if not clean_msg or not my_cid:
         return
-    if "task completed" not in clean_msg.lower():
+    if prefix_task_completed and "task completed" not in clean_msg.lower():
         clean_msg = f"Task Completed: {clean_msg}"
 
     if source == "portal_form":
@@ -1870,14 +2024,17 @@ def _render_apply_tab(
     new_creds = st.session_state.pop("new_candidate_credentials", None)
     if new_creds:
         with st.container(border=True):
-            st.success("Your Candidate Login Credentials (save these to sign in & use Slack):")
+            st.success("Your Candidate Login Credentials — Please save your generated password below:")
             st.markdown(
                 f"- **Candidate ID (Autofilled):** `{new_creds['candidate_id']}`\n"
                 f"- **Email (Login ID):** `{new_creds['email']}`\n"
                 f"- **Generated Password:** `{new_creds['password']}`"
             )
-            st.caption(
-                f"In Slack `#recruitment-desk`, type: `login {new_creds['email']} {new_creds['password']}`"
+            st.code(new_creds["password"], language=None)
+            st.info(
+                "Where your password went: It is stored securely as a cryptographic hash in `candidate_users.csv` "
+                "and included in your confirmation email (logged in `email_logs.csv`). "
+                "You can sign in under **Candidate Login** and **change this password anytime** in the **Account & Password** tab."
             )
 
     last_email = st.session_state.pop("last_email_preview", None)
@@ -2726,6 +2883,47 @@ def _render_chat_assistant_tab(eval_today: pd.Timestamp, candidate_user: dict) -
         st.rerun()
 
 
+def _render_account_password_tab(candidate_user: dict) -> None:
+    """Allow authenticated candidates to update their account password."""
+    st.subheader("Account & Change Password")
+    st.markdown(
+        f"- **Candidate ID:** `{candidate_user['candidate_id']}`\n"
+        f"- **Full Name:** {candidate_user['name']}\n"
+        f"- **Email (Login ID):** `{candidate_user['email']}`"
+    )
+    st.caption(
+        "Your login password is stored securely as a PBKDF2-SHA256 hash in `candidate_users.csv`. "
+        "Update your temporary generated password below."
+    )
+
+    with st.form("candidate_change_password_form", clear_on_submit=True):
+        cur_pw = st.text_input("Current Password *", type="password", key="cand_cur_pw")
+        new_pw = st.text_input(
+            "New Password *",
+            type="password",
+            placeholder="Minimum 6 characters",
+            key="cand_new_pw",
+        )
+        confirm_pw = st.text_input(
+            "Confirm New Password *",
+            type="password",
+            placeholder="Re-enter new password",
+            key="cand_confirm_pw",
+        )
+        save_pw_btn = st.form_submit_button("Update Password", type="primary")
+
+    if save_pw_btn:
+        if new_pw != confirm_pw:
+            st.error("New password and confirmation do not match.")
+        else:
+            ok, msg = update_candidate_password(candidate_user["candidate_id"], cur_pw, new_pw)
+            if ok:
+                st.session_state["candidate_flash"] = ("success", msg)
+                st.rerun()
+            else:
+                st.error(msg)
+
+
 def render_candidate_portal(
     candidates_df: pd.DataFrame,
     eval_vacancies_df: pd.DataFrame,
@@ -2754,8 +2952,14 @@ def render_candidate_portal(
 
         show_flash("candidate_flash")
 
-        tab_vacancies, tab_apply, tab_track, tab_chat = st.tabs(
-            ["Open Vacancies", "Apply for a Role", "Track / Modify Application", "Chat with Assistant"]
+        tab_vacancies, tab_apply, tab_track, tab_chat, tab_account = st.tabs(
+            [
+                "Open Vacancies",
+                "Apply for a Role",
+                "Track / Modify Application",
+                "Chat with Assistant",
+                "Account & Password",
+            ]
         )
         with tab_vacancies:
             _render_open_vacancies_tab(eval_vacancies_df)
@@ -2765,6 +2969,8 @@ def render_candidate_portal(
             _render_track_modify_tab(eval_vacancies_df, applications_df, eval_today, candidate_user)
         with tab_chat:
             _render_chat_assistant_tab(eval_today, candidate_user)
+        with tab_account:
+            _render_account_password_tab(candidate_user)
     else:
         st.title("Candidate Portal")
         st.caption(

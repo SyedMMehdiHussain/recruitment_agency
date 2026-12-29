@@ -1,0 +1,28 @@
+role_id,role,status,closes,description
+JOB-001,React developer,opened,30 December,"Role Overview: Build responsive, accessible web applications using modern React and TypeScript.
+Key Responsibilities: Architect reusable UI components, integrate REST and GraphQL APIs, optimize frontend performance, and write unit and integration tests.
+Required Skills: React, TypeScript, JavaScript, Next.js, HTML5, CSS3, Redux, REST APIs, Jest, Git"
+JOB-002,Data analyst,closed,filled on 10 November,"Role Overview: Transform business and HR datasets into actionable dashboards and executive insights.
+Key Responsibilities: Write optimized SQL queries, build automated reporting pipelines, design Power BI or Tableau visualizations, and partner with stakeholders on KPIs.
+Required Skills: SQL, Python, Excel, Power BI, Tableau, Data Analysis, Statistical Modeling, Reporting"
+JOB-003,HR officer,open,25 December,"Role Overview: Lead end-to-end recruitment, onboarding, employee relations, and HR operations.
+Key Responsibilities: Manage full-cycle recruiting, screen candidates, coordinate interviews, maintain HRIS and ATS records, and ensure policy and payroll compliance.
+Required Skills: Talent Acquisition, Recruitment, Onboarding, HRIS, Employee Relations, ATS Management, Policy Compliance, Payroll, Interviews, Communication"
+JOB-004,CEO,open,28 December,"Role Overview: Provide executive leadership, company vision, and strategic growth across all divisions.
+Key Responsibilities: Define corporate strategy, lead executive teams, manage board and investor relations, drive P&L performance, and foster organizational culture.
+Required Skills: Executive Leadership, Corporate Strategy, P&L Management, Board Relations, Fundraising, Operations, Stakeholder Management, Business Development"
+JOB-005,CFO, open, 28 December,"Role Overview: Oversee financial strategy, budgeting, forecasting, risk management, and compliance.
+Key Responsibilities: Lead FP&A, oversee audits and GAAP/IFRS reporting, manage cash flow and capital allocation, and advise the CEO and board on financial performance.
+Required Skills: Financial Modeling, FP&A, Budgeting, Forecasting, GAAP, IFRS, Audit, Risk Management, Capital Allocation, Corporate Finance, Excel"
+JOB-006,ML Engineer, open, 9 December,"Role Overview: Design, train, deploy, and monitor production machine learning systems at scale.
+Key Responsibilities: Build ML training and inference pipelines, optimize deep learning and NLP models, manage MLOps workflows, and deploy containerized services.
+Required Skills: Python, Machine Learning, Deep Learning, PyTorch, TensorFlow, Scikit-learn, MLOps, Docker, Kubernetes, SQL, NLP"
+JOB-007,Spring Boot Developer,open,10 December,"Role Overview: Develop scalable, secure enterprise backend microservices using Java and Spring Boot.
+Key Responsibilities: Design RESTful APIs, manage JPA/Hibernate persistence, integrate Kafka or messaging queues, write JUnit tests, and deploy containerized microservices.
+Required Skills: Java, Spring Boot, Microservices, REST APIs, Hibernate, JPA, SQL, PostgreSQL, Maven, Docker, JUnit, Git"
+JOB-008,Data Scientist, open, 25 December,"Role Overview: Apply statistical modeling, experimentation, and machine learning to solve product problems.
+Key Responsibilities: Perform exploratory data analysis, design A/B tests, build predictive models in Python, and communicate findings to product and engineering leaders.
+Required Skills: Python, SQL, Machine Learning, Statistics, Pandas, Scikit-learn, Data Visualization, A/B Testing, Feature Engineering, Predictive Modeling"
+JOB-009,BackEnd Dev,open,20 December,"Role Overview: Build reliable, high-throughput backend APIs, data services, and cloud infrastructure.
+Key Responsibilities: Architect REST/GraphQL endpoints, optimize relational and NoSQL databases, implement authentication and caching, and maintain CI/CD pipelines.
+Required Skills: Python, Node.js, Java, REST APIs, SQL, PostgreSQL, Redis, Docker, Microservices, Git, CI/CD"

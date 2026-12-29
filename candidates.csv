@@ -1,0 +1,17 @@
+candidate_id,name,email,skills,years
+C-001,Ayesha Khan,ayesha.khan@example.com,"React, TypeScript, Next.js, Tailwind CSS, Docker",3
+C-002,Bilal Ahmed,bilal.ahmed@example.com,"SQL, Python, Excel, HR Analytics, Power BI",4
+C-003,Zainab Raza,zainab.raza@example.com,"Talent Acquisition, Onboarding, HRIS, Employee Relations, Kubernetes",5
+C-004,Usman Tariq,usman.tariq@example.com,"JavaScript, React, Node.js, Recruitment Coordination",2
+C-005,Fatima Noor,fatima.noor@example.com,"Full-Cycle Recruiting, Policy Compliance, Payroll, Interviews",4
+C-006,Hamza Siddiqui,hamza.siddiqui@example.com,"SQL, Python, Tableau, Statistical Modeling",3
+C-007,Sara Malik,sara.malik@example.com,"React, Redux, GraphQL, Jest",4
+C-008,Omer Farooq,omer.farooq@example.com,"HR Operations, Sourcing, ATS Management, Communication",2
+C-009,Hina Javed,hina.javed@example.com,"React, JavaScript, HTML5, CSS3, REST APIs, SQL developer",3
+C-010,Kamran Yousuf,kamran.yousuf@example.com,"Recruitment, Screening, Training & Development, MS Office",3
+C-011,Test Candidate,test.candidate@example.com,"Python, Streamlit",2
+C-012,Ahmad Khan,ahmad.khan@example.com,"Leadership, PMO, Executive MBA, Blackbelt 6 Sigma",15
+C-013,Mehak Rafiq,mehak.r.rafiq@gmail.com,"Python, Matlab, Octave, Docker",10
+C-014,syed hussain,mehdihussaini138@gmail.com,"Leadership, Python, Public speaking, Kubernetes, Business operations",11
+C-015,Ahmad hussain,ahmad.hussain@example.com,"MBA, Finance",20
+C-016,Ali Khan,ali.khan@example.com,HR operations,1

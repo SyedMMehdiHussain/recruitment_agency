@@ -13,16 +13,9 @@ uploaded_cvs/
 pyproject.toml
 uv.lock
 
-# Runtime data, credentials/password hashes, and logs (auto-seeded on startup)
+# Credential, password-hash, and Slack/email activity logs (auto-created locally on startup)
 admin_users.csv
 candidate_users.csv
-candidates.csv
-applications.csv
-vacancies.csv
 email_logs.csv
-withdrawal_requests.csv
-withdrawals.csv
 slack_activity.csv
 slack_sessions.csv
-hr_candidates.csv
-hr_vacancies.csv

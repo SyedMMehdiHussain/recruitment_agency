@@ -1,0 +1,5 @@
+request_id,application_id,candidate_id,candidate_name,role_applied,reason,requested_at,approval_status,reviewed_by,reviewed_at
+WDR-001,APP-1003,C-003,Zainab Raza,HR officer,accepted another offer,2026-12-18T06:36:41,rejected,admin,2026-12-18T06:37:24
+WDR-002,APP-1016,C-016,Ali Khan,HR officer,no longer interested,2026-12-24T06:23:02,approved,admin,2026-12-24T06:23:35
+WDR-003,APP-1013,C-013,Mehak Rafiq,Data Scientist,no longer interested - APP-1013 and APP-1017,2026-12-24T06:30:11,approved,admin,2026-12-24T06:31:03
+WDR-004,APP-1017,C-013,Mehak Rafiq,HR officer,no longer interested - APP-1013 and APP-1017,2026-12-24T06:30:11,rejected,admin,2026-12-24T06:31:14
