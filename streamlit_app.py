@@ -683,20 +683,43 @@ def _migrate_candidate_emails_and_accounts() -> None:
         users_df[CANDIDATE_USERS_COLUMNS].to_csv(CANDIDATE_USERS_PATH, index=False)
 
 
+def _clean_secret_value(val: object) -> str:
+    text = str(val).strip()
+    if len(text) >= 2 and ((text[0] == '"' and text[-1] == '"') or (text[0] == "'" and text[-1] == "'")):
+        text = text[1:-1].strip()
+    return text
+
+
 def _sync_streamlit_secrets_to_env() -> None:
     """Populate os.environ from Streamlit Secrets when deployed on Streamlit Community Cloud."""
+    from collections.abc import Mapping
+
+    has_local_env = (BASE_DIR / ".env").exists()
     try:
         secrets_obj = st.secrets
-        for key, val in secrets_obj.items():
-            if isinstance(val, dict):
-                for sub_k, sub_v in val.items():
-                    if isinstance(sub_v, (str, int, float, bool)) and str(sub_k) not in os.environ:
-                        os.environ[str(sub_k)] = str(sub_v)
-            elif isinstance(val, (str, int, float, bool)) and str(key) not in os.environ:
-                os.environ[str(key)] = str(val)
+        raw_items = secrets_obj.to_dict() if hasattr(secrets_obj, "to_dict") else dict(secrets_obj)
     except Exception:
         # Running outside a Streamlit secrets context (e.g. CLI/local without secrets.toml)
-        pass
+        return
+
+    def _apply(k: object, v: object) -> None:
+        key_str = str(k).strip()
+        if not key_str or isinstance(v, Mapping):
+            return
+        if isinstance(v, (str, int, float, bool)):
+            cleaned = _clean_secret_value(v)
+            if not cleaned:
+                return
+            current = os.environ.get(key_str, "").strip()
+            if not current or not has_local_env:
+                os.environ[key_str] = cleaned
+
+    for key, val in raw_items.items():
+        if isinstance(val, Mapping):
+            for sub_k, sub_v in val.items():
+                _apply(sub_k, sub_v)
+        else:
+            _apply(key, val)
 
 
 def ensure_csv_files() -> None:

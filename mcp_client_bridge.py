@@ -411,6 +411,41 @@ def _format_open_vacancies_fallback(vac_result: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _clean_api_key(raw: str) -> str:
+    text = (raw or "").strip()
+    if len(text) >= 2 and ((text[0] == '"' and text[-1] == '"') or (text[0] == "'" and text[-1] == "'")):
+        text = text[1:-1].strip()
+    return text
+
+
+def _resolve_gemini_api_key() -> tuple[str, str]:
+    """Resolve GEMINI_API_KEY from .env / os.environ or Streamlit secrets without leaking the secret."""
+    load_dotenv(BASE_DIR / ".env")
+    env_key = _clean_api_key(os.getenv("GEMINI_API_KEY", ""))
+    if env_key:
+        return env_key, (".env" if (BASE_DIR / ".env").exists() else "os.environ / st.secrets")
+
+    try:
+        from collections.abc import Mapping
+        import streamlit as st
+
+        secrets_dict = st.secrets.to_dict() if hasattr(st.secrets, "to_dict") else dict(st.secrets)
+        if isinstance(secrets_dict.get("GEMINI_API_KEY"), (str, int, float)):
+            sec_key = _clean_api_key(str(secrets_dict["GEMINI_API_KEY"]))
+            if sec_key:
+                os.environ["GEMINI_API_KEY"] = sec_key
+                return sec_key, "st.secrets"
+        for val in secrets_dict.values():
+            if isinstance(val, Mapping) and "GEMINI_API_KEY" in val:
+                sec_key = _clean_api_key(str(val["GEMINI_API_KEY"]))
+                if sec_key:
+                    os.environ["GEMINI_API_KEY"] = sec_key
+                    return sec_key, "st.secrets"
+    except Exception:
+        pass
+    return "", "none"
+
+
 async def _async_run_mcp_gemini_turn(
     user_message: str,
     history: list[types.Content],
@@ -418,11 +453,12 @@ async def _async_run_mcp_gemini_turn(
     authenticated_candidate_id: str | None = None,
     pending_state: dict[str, Any] | None = None,
 ) -> tuple[str, list[dict[str, Any]], list[types.Content]]:
-    load_dotenv(BASE_DIR / ".env")
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key:
+    api_key, key_source = _resolve_gemini_api_key()
+    if not api_key or api_key.lower().startswith("your-gemini-api-key"):
         return (
-            "GEMINI_API_KEY is not configured in `.env`. Add your key to enable the assistant.",
+            "GEMINI_API_KEY is missing or still set to the placeholder value. "
+            "On Streamlit Cloud, open **Manage app → Settings → Secrets** and set a valid "
+            "`GEMINI_API_KEY = \"...\"` (or update `.env` locally), then reboot the app.",
             [],
             history,
         )
@@ -559,6 +595,15 @@ async def _async_run_mcp_gemini_turn(
                         gen_config,
                     )
                 except Exception as exc:
+                    if "API_KEY_INVALID" in str(exc) or "API key not valid" in str(exc):
+                        return (
+                            f"Gemini rejected the configured `GEMINI_API_KEY` (source: `{key_source}`, "
+                            f"length: {len(api_key)}). Please verify you pasted a valid active Gemini API key "
+                            "(without extra quotes or spaces) in **Streamlit Cloud → Manage app → Settings → Secrets** "
+                            "or your local `.env`, then reboot the app.",
+                            tool_logs,
+                            history,
+                        )
                     if _is_transient_gemini_error(exc):
                         if _is_vacancy_list_query(user_message):
                             mcp_result = await session.call_tool("list_open_vacancies", {})
