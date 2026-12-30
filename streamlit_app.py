@@ -2127,10 +2127,13 @@ def _render_open_vacancies_tab(eval_vacancies_df: pd.DataFrame) -> None:
                             key=f"preselect_role_{selected_rid}",
                         ):
                             st.session_state["preselected_apply_role"] = sel["role_clean"]
+                            if st.session_state.get("candidate_user"):
+                                st.session_state["pending_portal_tab"] = "Apply for a Role"
+                            else:
+                                st.session_state["pending_guest_tab"] = "Apply for a Role"
                             st.session_state["candidate_flash"] = (
                                 "info",
-                                f"Role **{sel['role_clean']}** (`{sel['role_id_clean']}`) pre-selected. "
-                                "Switch to the **Apply for a Role** tab to upload your CV and apply.",
+                                f"Role **{sel['role_clean']}** (`{sel['role_id_clean']}`) pre-selected.",
                             )
                             st.rerun()
                     with b_close:
@@ -3160,29 +3163,42 @@ def render_candidate_portal(
                 st.session_state.pop("chat_gemini_history", None)
                 st.session_state.pop("chat_pending_state", None)
                 st.session_state.pop("candidate_pending_mod", None)
+                st.session_state.pop("candidate_portal_tab", None)
                 st.session_state["candidate_flash"] = ("info", "Signed out of Candidate Portal.")
                 st.rerun()
 
         show_flash("candidate_flash")
 
-        tab_vacancies, tab_apply, tab_track, tab_chat, tab_account = st.tabs(
-            [
-                "Open Vacancies",
-                "Apply for a Role",
-                "Track / Modify Application",
-                "Chat with Assistant",
-                "Account & Password",
-            ]
+        portal_tabs = [
+            "Open Vacancies",
+            "Apply for a Role",
+            "Track / Modify Application",
+            "Chat with Assistant",
+            "Account & Password",
+        ]
+        pending_tab = st.session_state.pop("pending_portal_tab", None)
+        if pending_tab in portal_tabs:
+            st.session_state["candidate_portal_tab"] = pending_tab
+        if st.session_state.get("candidate_portal_tab") not in portal_tabs:
+            st.session_state["candidate_portal_tab"] = portal_tabs[0]
+        selected_portal_tab = st.radio(
+            "Candidate Portal Navigation",
+            portal_tabs,
+            horizontal=True,
+            label_visibility="collapsed",
+            key="candidate_portal_tab",
         )
-        with tab_vacancies:
+        st.divider()
+
+        if selected_portal_tab == "Open Vacancies":
             _render_open_vacancies_tab(eval_vacancies_df)
-        with tab_apply:
+        elif selected_portal_tab == "Apply for a Role":
             _render_apply_tab(eval_vacancies_df, eval_today, logged_in_candidate=candidate_user)
-        with tab_track:
+        elif selected_portal_tab == "Track / Modify Application":
             _render_track_modify_tab(eval_vacancies_df, applications_df, eval_today, candidate_user)
-        with tab_chat:
+        elif selected_portal_tab == "Chat with Assistant":
             _render_chat_assistant_tab(eval_today, candidate_user)
-        with tab_account:
+        else:
             _render_account_password_tab(candidate_user)
     else:
         st.title("Candidate Portal")
@@ -3192,14 +3208,26 @@ def render_candidate_portal(
         )
         show_flash("candidate_flash")
 
-        tab_login, tab_vacancies, tab_apply = st.tabs(
-            ["Candidate Login", "Open Vacancies", "Apply for a Role"]
+        guest_tabs = ["Candidate Login", "Open Vacancies", "Apply for a Role"]
+        pending_guest = st.session_state.pop("pending_guest_tab", None)
+        if pending_guest in guest_tabs:
+            st.session_state["guest_portal_tab"] = pending_guest
+        if st.session_state.get("guest_portal_tab") not in guest_tabs:
+            st.session_state["guest_portal_tab"] = guest_tabs[0]
+        selected_guest_tab = st.radio(
+            "Candidate Guest Navigation",
+            guest_tabs,
+            horizontal=True,
+            label_visibility="collapsed",
+            key="guest_portal_tab",
         )
-        with tab_login:
+        st.divider()
+
+        if selected_guest_tab == "Candidate Login":
             _render_candidate_login_tab()
-        with tab_vacancies:
+        elif selected_guest_tab == "Open Vacancies":
             _render_open_vacancies_tab(eval_vacancies_df)
-        with tab_apply:
+        else:
             _render_apply_tab(eval_vacancies_df, eval_today, logged_in_candidate=None)
 
 
@@ -3273,12 +3301,26 @@ def render_admin_dashboard(
     k3.metric("Total Applications", total_apps_count)
     k4.metric("Interviews Scheduled", interviews_scheduled_count)
 
-    tab_apps, tab_vacancies, tab_candidates, tab_users, tab_slack_mcp = st.tabs(
-        ["Manage Applications", "Manage Vacancies", "Candidates Directory", "Admin Users", "Slack & MCP"]
+    admin_tabs = [
+        "Manage Applications",
+        "Manage Vacancies",
+        "Candidates Directory",
+        "Admin Users",
+        "Slack & MCP",
+    ]
+    if st.session_state.get("admin_dashboard_tab") not in admin_tabs:
+        st.session_state["admin_dashboard_tab"] = admin_tabs[0]
+    selected_admin_tab = st.radio(
+        "Admin Dashboard Navigation",
+        admin_tabs,
+        horizontal=True,
+        label_visibility="collapsed",
+        key="admin_dashboard_tab",
     )
+    st.divider()
 
     # --- Tab 1: Manage Applications ---
-    with tab_apps:
+    if selected_admin_tab == "Manage Applications":
         st.subheader(f"Pending Withdrawal Approvals ({len(pending_withdrawals_df)})")
         if pending_withdrawals_df.empty:
             st.caption("No candidate withdrawal requests awaiting approval.")
@@ -3501,7 +3543,7 @@ def render_admin_dashboard(
                 )
 
     # --- Tab 2: Manage Vacancies (Separated Open & Closed) ---
-    with tab_vacancies:
+    elif selected_admin_tab == "Manage Vacancies":
         open_vac_df = eval_vacancies_df[eval_vacancies_df["computed_status"] == "open"][
             ["role_id", "role", "status", "closes", "computed_status", "reason"]
         ].copy()
@@ -3652,7 +3694,7 @@ def render_admin_dashboard(
                         st.rerun()
 
     # --- Tab 3: Candidates Directory ---
-    with tab_candidates:
+    elif selected_admin_tab == "Candidates Directory":
         st.subheader("Candidates Directory")
         cand_query = st.text_input(
             "Search by Candidate Name or Skills",
@@ -3750,7 +3792,7 @@ def render_admin_dashboard(
                     st.error(msg_r)
 
     # --- Tab 4: Admin Users Management ---
-    with tab_users:
+    elif selected_admin_tab == "Admin Users":
         st.subheader("Admin Users")
         users_df = load_csv(ADMIN_USERS_PATH, ADMIN_USERS_COLUMNS)
         st.dataframe(
@@ -3801,7 +3843,7 @@ def render_admin_dashboard(
                     st.rerun()
 
     # --- Tab 5: Slack & MCP Integration ---
-    with tab_slack_mcp:
+    else:
         st.subheader("Slack Socket Mode & MCP Server Integration")
         st.caption(
             "Both this app's chatbot and the Slack Socket Mode bot (`slack_bot.py`) execute tools "
