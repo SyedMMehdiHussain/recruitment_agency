@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 import json
 import os
 import sys
@@ -37,6 +38,9 @@ GEMINI_FALLBACK_MODELS = (
     "gemini-3.5-flash-lite",
     "gemini-3.5-flash",
 )
+MAX_DAILY_MESSAGES = 50
+MAX_REPEAT_MESSAGES = 10
+GUARDRAILS_COLUMNS = ["timestamp", "date", "channel", "user_key", "message_norm"]
 
 _BRIDGE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mcp-bridge")
 
@@ -151,6 +155,69 @@ MUTATING_CANDIDATE_TOOLS = {
     "reschedule_interview",
 }
 ADMIN_ONLY_MCP_TOOLS = {"post_slack_message", "list_slack_channels"}
+
+
+def _guardrails_file_path() -> Path:
+    override = os.getenv("RECRUITMENT_DATA_DIR", "").strip()
+    data_dir = Path(override) if override else BASE_DIR
+    return data_dir / "chat_guardrails.csv"
+
+
+def _normalize_guardrail_message(text: str) -> str:
+    return " ".join((text or "").strip().lower().split())
+
+
+def check_and_record_message_guardrail(
+    user_key: str,
+    message_text: str,
+    channel: str = "chatbot",
+    today_str: str | None = None,
+) -> tuple[bool, str]:
+    """Enforce max 50 messages/day and no repetition of the same message > 10 times."""
+    clean_key = (user_key or "").strip().lower() or "anonymous"
+    date_label = (today_str or "").strip() or datetime.now().strftime("%Y-%m-%d")
+    msg_norm = _normalize_guardrail_message(message_text)
+    gpath = _guardrails_file_path()
+
+    rows: list[dict[str, str]] = []
+    if gpath.exists() and gpath.stat().st_size > 0:
+        with gpath.open(mode="r", encoding="utf-8", newline="") as file:
+            reader = csv.DictReader(file)
+            for r in reader:
+                rows.append({col: str(r.get(col, "")).strip() for col in GUARDRAILS_COLUMNS})
+
+    today_rows = [r for r in rows if r.get("user_key") == clean_key and r.get("date") == date_label]
+    if len(today_rows) >= MAX_DAILY_MESSAGES:
+        return (
+            False,
+            f"Guardrail limit reached: Only {MAX_DAILY_MESSAGES} messages per day are allowed "
+            f"(you have reached today's limit for `{date_label}`). Please try again tomorrow.",
+        )
+
+    if msg_norm:
+        repeat_count = sum(1 for r in today_rows if r.get("message_norm") == msg_norm)
+        if repeat_count >= MAX_REPEAT_MESSAGES:
+            return (
+                False,
+                f"Guardrail limit reached: Repeating the same message more than {MAX_REPEAT_MESSAGES} times "
+                "is not allowed. Please enter a different message.",
+            )
+
+    write_header = not gpath.exists() or gpath.stat().st_size == 0
+    with gpath.open(mode="a", encoding="utf-8", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=GUARDRAILS_COLUMNS)
+        if write_header:
+            writer.writeheader()
+        writer.writerow(
+            {
+                "timestamp": datetime.now().isoformat(timespec="seconds"),
+                "date": date_label,
+                "channel": (channel or "chatbot").strip().lower(),
+                "user_key": clean_key,
+                "message_norm": msg_norm,
+            }
+        )
+    return True, ""
 
 _CONFIRMATION_PHRASES = {
     "yes",

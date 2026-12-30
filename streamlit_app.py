@@ -37,6 +37,7 @@ WITHDRAWAL_REQUESTS_PATH = BASE_DIR / "withdrawal_requests.csv"
 EMAIL_LOGS_PATH = BASE_DIR / "email_logs.csv"
 SLACK_ACTIVITY_PATH = BASE_DIR / "slack_activity.csv"
 SLACK_SESSIONS_PATH = BASE_DIR / "slack_sessions.csv"
+PORTAL_NOTIFICATIONS_PATH = BASE_DIR / "portal_notifications.csv"
 SLACK_BOT_PATH = BASE_DIR / "slack_bot.py"
 SLACK_PID_FILE = BASE_DIR / ".slack_bot.pid"
 SLACK_LOG_FILE = BASE_DIR / "slack_bot.log"
@@ -93,6 +94,7 @@ SLACK_ACTIVITY_COLUMNS = [
     "tools_used",
 ]
 SLACK_SESSIONS_COLUMNS = ["slack_user_id", "candidate_id", "email", "name", "logged_in_at"]
+PORTAL_NOTIFICATIONS_COLUMNS = ["timestamp", "candidate_id", "source", "message", "tools_used"]
 
 # Pipeline: submitted -> under_review -> shortlisted / rejected -> interview_scheduled -> hired / rejected
 PIPELINE_STAGES = [
@@ -126,6 +128,8 @@ ALLOWED_STATUS_TRANSITIONS: dict[str, list[str]] = {
 TERMINAL_STATUSES = {"hired", "rejected", "withdrawn"}
 ACTIVE_STATUSES = {"submitted", "under_review", "shortlisted", "interview_scheduled"}
 SLOT_HOLDING_STATUSES = {"shortlisted", "interview_scheduled"}
+OPEN_VACANCY_STATUSES = {"open", "opened", "available", "active"}
+SLACK_INBOUND_CHAT_EVENTS = {"channel_message", "channel_mention", "dm", "app_mention"}
 CV_SHORTLIST_THRESHOLD = 75.0
 
 EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -875,6 +879,7 @@ def ensure_csv_files() -> None:
         (EMAIL_LOGS_PATH, EMAIL_LOGS_COLUMNS, []),
         (SLACK_ACTIVITY_PATH, SLACK_ACTIVITY_COLUMNS, []),
         (SLACK_SESSIONS_PATH, SLACK_SESSIONS_COLUMNS, []),
+        (PORTAL_NOTIFICATIONS_PATH, PORTAL_NOTIFICATIONS_COLUMNS, []),
     ]
     for path, columns, seed_rows in specs:
         if not path.exists():
@@ -1202,10 +1207,24 @@ def get_eval_today() -> pd.Timestamp:
     return pd.Timestamp(now)
 
 
+def _parse_vacancy_closing_date(closes_text: str, eval_date: pd.Timestamp) -> pd.Timestamp:
+    """Parse vacancy closing date supporting explicit years and Dec->Jan rollover."""
+    clean = (closes_text or "").strip()
+    if not clean:
+        return pd.NaT
+    if re.search(r"\b\d{4}\b", clean):
+        return pd.to_datetime(clean, errors="coerce")
+    parsed = pd.to_datetime(f"{clean} {eval_date.year}", errors="coerce")
+    if pd.notna(parsed) and eval_date.month == 12 and parsed.month <= 2:
+        next_year = pd.to_datetime(f"{clean} {eval_date.year + 1}", errors="coerce")
+        if pd.notna(next_year):
+            return next_year
+    return parsed
+
+
 def evaluate_vacancies(vacancies_df: pd.DataFrame, today: pd.Timestamp | None = None) -> pd.DataFrame:
     """Compute computed_status and human-readable reason for each vacancy row."""
     eval_date = today if today is not None else get_eval_today()
-    current_year = eval_date.year
 
     evaluated = vacancies_df.copy()
     computed_statuses: list[str] = []
@@ -1214,13 +1233,9 @@ def evaluate_vacancies(vacancies_df: pd.DataFrame, today: pd.Timestamp | None = 
     for _, row in evaluated.iterrows():
         raw_status = str(row["status"]).strip()
         closes_text = str(row["closes"]).strip()
-        parsed_date = (
-            pd.to_datetime(f"{closes_text} {current_year}", errors="coerce")
-            if closes_text
-            else pd.NaT
-        )
+        parsed_date = _parse_vacancy_closing_date(closes_text, eval_date)
 
-        if raw_status.lower() == "open":
+        if raw_status.lower() in OPEN_VACANCY_STATUSES:
             if pd.notna(parsed_date) and parsed_date < eval_date:
                 computed_statuses.append("closed")
                 reasons.append(f"Deadline {closes_text} passed")
@@ -1532,7 +1547,8 @@ def review_withdrawal_request(request_id: str, approve: bool, admin_username: st
             )
         _notify_hr_slack_if_configured(
             f":white_check_mark: Withdrawal request *{request_id}* for `{aid}` "
-            f"approved by `{admin_username}`."
+            f"approved by `{admin_username}`.",
+            candidate_id=cid,
         )
         if to_email:
             send_applicant_email(
@@ -1546,7 +1562,7 @@ def review_withdrawal_request(request_id: str, approve: bool, admin_username: st
                 outcome_status="withdrawal_approved",
                 status_note=reason,
             )
-        notify_candidate_task_completion(
+        sent_to_slack = notify_candidate_task_completion(
             cand_payload,
             f"Withdrawal Approved: Your withdrawal request **{request_id}** for **{aid}** ({role_applied}) "
             f"was approved by admin (`{admin_username}`). Your application status is now `withdrawn`.",
@@ -1554,10 +1570,10 @@ def review_withdrawal_request(request_id: str, approve: bool, admin_username: st
             source="admin_review",
             prefix_task_completed=False,
         )
+        channel_note = "email, Slack `#recruitment-desk`, and Portal" if sent_to_slack else "email and Portal"
         return (
             True,
-            f"Approved withdrawal request **{request_id}** for **{aid}** "
-            "(candidate notified via email, Slack `#recruitment-desk`, and Portal Chat).",
+            f"Approved withdrawal request **{request_id}** for **{aid}** (candidate notified via {channel_note}).",
         )
 
     apps_df.at[app_idx, "notes"] = append_note(
@@ -1571,7 +1587,8 @@ def review_withdrawal_request(request_id: str, approve: bool, admin_username: st
     requests_df.at[req_idx, "reviewed_at"] = now_str
     save_csv(requests_df, WITHDRAWAL_REQUESTS_PATH, WITHDRAWAL_REQUESTS_COLUMNS)
     _notify_hr_slack_if_configured(
-        f":x: Withdrawal request *{request_id}* for `{aid}` rejected by `{admin_username}`."
+        f":x: Withdrawal request *{request_id}* for `{aid}` rejected by `{admin_username}`.",
+        candidate_id=cid,
     )
     current_app_status = apps_df.at[app_idx, "status"].strip()
     if to_email:
@@ -1586,7 +1603,7 @@ def review_withdrawal_request(request_id: str, approve: bool, admin_username: st
             outcome_status="withdrawal_rejected",
             status_note=current_app_status,
         )
-    notify_candidate_task_completion(
+    sent_to_slack = notify_candidate_task_completion(
         cand_payload,
         f"Withdrawal Declined: Your withdrawal request **{request_id}** for **{aid}** ({role_applied}) "
         f"was rejected by admin (`{admin_username}`). Your application remains `{current_app_status}`.",
@@ -1594,10 +1611,11 @@ def review_withdrawal_request(request_id: str, approve: bool, admin_username: st
         source="admin_review",
         prefix_task_completed=False,
     )
+    channel_note = "email, Slack `#recruitment-desk`, and Portal" if sent_to_slack else "email and Portal"
     return (
         True,
         f"Rejected withdrawal request **{request_id}**; **{aid}** remains `{current_app_status}` "
-        "(candidate notified via email, Slack `#recruitment-desk`, and Portal Chat).",
+        f"(candidate notified via {channel_note}).",
     )
 
 
@@ -1727,8 +1745,25 @@ def stop_slack_socket_bot() -> tuple[bool, str]:
     return True, f"Stopped Slack Socket Mode bot (PID {pid})."
 
 
-def _notify_hr_slack_if_configured(text: str) -> None:
-    """Best-effort Slack HR channel alert via mcp_server.py."""
+def candidate_has_used_slack_chat(candidate_id: str) -> bool:
+    """Return True only if the candidate has actually chatted with the agent via Slack."""
+    cid_low = (candidate_id or "").strip().lower()
+    if not cid_low or not SLACK_ACTIVITY_PATH.exists() or SLACK_ACTIVITY_PATH.stat().st_size == 0:
+        return False
+    df = pd.read_csv(SLACK_ACTIVITY_PATH, dtype=str, keep_default_na=False)
+    for col in SLACK_ACTIVITY_COLUMNS:
+        if col not in df.columns:
+            df[col] = ""
+    mask = (df["candidate_id"].str.strip().str.lower() == cid_low) & (
+        df["event_type"].str.strip().str.lower().isin(SLACK_INBOUND_CHAT_EVENTS)
+    )
+    return bool(mask.any())
+
+
+def _notify_hr_slack_if_configured(text: str, candidate_id: str = "") -> None:
+    """Best-effort Slack HR channel alert via mcp_server.py (only when candidate used Slack chat)."""
+    if candidate_id and not candidate_has_used_slack_chat(candidate_id):
+        return
     load_dotenv(BASE_DIR / ".env")
     bot_token = os.getenv("SLACK_BOT_TOKEN", "").strip()
     hr_channel = os.getenv("SLACK_HR_CHANNEL_ID", "").strip()
@@ -1902,65 +1937,111 @@ def _append_portal_chat_assistant_message(
     )
 
 
+def load_candidate_portal_notifications(candidate_id: str) -> list[dict]:
+    """Load Portal-side notifications (e.g., admin withdrawal review outcomes) for candidate_id."""
+    if not PORTAL_NOTIFICATIONS_PATH.exists() or PORTAL_NOTIFICATIONS_PATH.stat().st_size == 0:
+        return []
+    df = pd.read_csv(PORTAL_NOTIFICATIONS_PATH, dtype=str, keep_default_na=False)
+    for col in PORTAL_NOTIFICATIONS_COLUMNS:
+        if col not in df.columns:
+            df[col] = ""
+    cid_low = (candidate_id or "").strip().lower()
+    if not cid_low:
+        return []
+    own = df[df["candidate_id"].str.strip().str.lower() == cid_low].copy()
+    return own.to_dict(orient="records")
+
+
+def _append_portal_notification(candidate_id: str, source: str, message: str, tools_label: str) -> None:
+    try:
+        write_header = not PORTAL_NOTIFICATIONS_PATH.exists() or PORTAL_NOTIFICATIONS_PATH.stat().st_size == 0
+        with PORTAL_NOTIFICATIONS_PATH.open(mode="a", encoding="utf-8", newline="") as file:
+            writer = csv.DictWriter(file, fieldnames=PORTAL_NOTIFICATIONS_COLUMNS)
+            if write_header:
+                writer.writeheader()
+            writer.writerow(
+                {
+                    "timestamp": datetime.now().isoformat(timespec="seconds"),
+                    "candidate_id": candidate_id,
+                    "source": source,
+                    "message": message,
+                    "tools_used": tools_label,
+                }
+            )
+    except Exception:
+        pass
+
+
 def notify_candidate_task_completion(
     candidate_user: dict,
     completion_message: str,
     tool_names: list[str] | None = None,
     source: str = "chatbot",
     prefix_task_completed: bool = True,
-) -> None:
-    """Ensure a confirmed task completion or decision notification reaches Slack #recruitment-desk and Chat Bot."""
+) -> bool:
+    """Deliver completion/decision updates to Portal Chat Bot, and post to Slack ONLY if user used Slack chat."""
     my_cid = (candidate_user.get("candidate_id") or "").strip()
     my_name = (candidate_user.get("name") or "").strip()
     my_email = (candidate_user.get("email") or "").strip()
     clean_msg = (completion_message or "").strip()
     if not clean_msg or not my_cid:
-        return
+        return False
     if prefix_task_completed and "task completed" not in clean_msg.lower():
         clean_msg = f"Task Completed: {clean_msg}"
 
+    tools_label = ", ".join(tool_names) if tool_names else "portal_action"
     if source == "portal_form":
         _append_portal_chat_assistant_message(candidate_user, clean_msg)
+    elif source == "admin_review":
+        _append_portal_notification(my_cid, source, clean_msg, tools_label)
+
+    # Strict rule: only post messages on Slack if this candidate has used Slack to chat with the agent
+    if not candidate_has_used_slack_chat(my_cid):
+        return False
 
     slack_uid = _lookup_slack_user_id_for_candidate(my_cid, my_email)
     mention_tag = f"<@{slack_uid}> " if slack_uid else ""
     channel_id = get_recruitment_desk_channel_id()
     slack_text = f"{mention_tag}*{my_name}* (`{my_cid}`) — {clean_msg}"
 
+    posted_to_slack = False
     if channel_id:
         try:
-            mcp_client_bridge.call_mcp_tool(
+            res = mcp_client_bridge.call_mcp_tool(
                 "post_slack_message",
                 {"channel": channel_id, "text": slack_text},
             )
+            posted_to_slack = isinstance(res, dict) and res.get("status") == "sent"
+        except Exception:
+            posted_to_slack = False
+
+    if posted_to_slack:
+        try:
+            if SLACK_ACTIVITY_PATH.exists() and SLACK_ACTIVITY_PATH.stat().st_size > 0:
+                existing_df = pd.read_csv(SLACK_ACTIVITY_PATH, dtype=str, keep_default_na=False)
+                if "candidate_id" not in existing_df.columns:
+                    existing_df["candidate_id"] = ""
+                    existing_df[SLACK_ACTIVITY_COLUMNS].to_csv(SLACK_ACTIVITY_PATH, index=False)
+            write_header = not SLACK_ACTIVITY_PATH.exists() or SLACK_ACTIVITY_PATH.stat().st_size == 0
+            with SLACK_ACTIVITY_PATH.open(mode="a", encoding="utf-8", newline="") as file:
+                writer = csv.DictWriter(file, fieldnames=SLACK_ACTIVITY_COLUMNS)
+                if write_header:
+                    writer.writeheader()
+                writer.writerow(
+                    {
+                        "timestamp": datetime.now().isoformat(timespec="seconds"),
+                        "event_type": f"{source}_completion",
+                        "channel": channel_id or "#recruitment-desk",
+                        "user_id": slack_uid or my_cid,
+                        "candidate_id": my_cid,
+                        "user_message": f"[{source}] confirmed action",
+                        "bot_reply": clean_msg,
+                        "tools_used": tools_label,
+                    }
+                )
         except Exception:
             pass
-
-    try:
-        if SLACK_ACTIVITY_PATH.exists() and SLACK_ACTIVITY_PATH.stat().st_size > 0:
-            existing_df = pd.read_csv(SLACK_ACTIVITY_PATH, dtype=str, keep_default_na=False)
-            if "candidate_id" not in existing_df.columns:
-                existing_df["candidate_id"] = ""
-                existing_df[SLACK_ACTIVITY_COLUMNS].to_csv(SLACK_ACTIVITY_PATH, index=False)
-        write_header = not SLACK_ACTIVITY_PATH.exists() or SLACK_ACTIVITY_PATH.stat().st_size == 0
-        with SLACK_ACTIVITY_PATH.open(mode="a", encoding="utf-8", newline="") as file:
-            writer = csv.DictWriter(file, fieldnames=SLACK_ACTIVITY_COLUMNS)
-            if write_header:
-                writer.writeheader()
-            writer.writerow(
-                {
-                    "timestamp": datetime.now().isoformat(timespec="seconds"),
-                    "event_type": f"{source}_completion",
-                    "channel": channel_id or "#recruitment-desk",
-                    "user_id": slack_uid or my_cid,
-                    "candidate_id": my_cid,
-                    "user_message": f"[{source}] confirmed action",
-                    "bot_reply": clean_msg,
-                    "tools_used": ", ".join(tool_names) if tool_names else "portal_action",
-                }
-            )
-    except Exception:
-        pass
+    return posted_to_slack
 
 
 # ---------------------------------------------------------------------------
@@ -2931,20 +3012,12 @@ def _render_chat_assistant_tab(eval_today: pd.Timestamp, candidate_user: dict) -
             st.session_state.pop("chat_pending_state", None)
             st.rerun()
 
-    slack_rows = load_candidate_slack_history(my_cid)
-    existing_assistant_texts = {
-        (m.get("text") or "").strip()
-        for m in st.session_state["chat_messages"]
-        if m.get("role") == "assistant"
-    }
-    visible_slack_rows = [
-        srow
-        for srow in slack_rows
-        if not (
-            str(srow.get("event_type", "")).endswith("_completion")
-            and (srow.get("bot_reply") or "").strip() in existing_assistant_texts
-        )
+    slack_rows = [
+        r
+        for r in load_candidate_slack_history(my_cid)
+        if str(r.get("event_type", "")).strip().lower() in SLACK_INBOUND_CHAT_EVENTS
     ]
+    portal_notifs = load_candidate_portal_notifications(my_cid)
 
     chat_box = st.container(height=420)
     with chat_box:
@@ -2958,10 +3031,18 @@ def _render_chat_assistant_tab(eval_today: pd.Timestamp, candidate_user: dict) -
                             st.markdown(f"**`{t['name']}`** — args: `{json.dumps(t['args'])}`")
                             st.json(t["result"])
 
-        if visible_slack_rows:
+        if portal_notifs:
             st.divider()
-            st.caption(f"Synced Slack `#recruitment-desk` Conversations for `{my_cid}` ({len(visible_slack_rows)})")
-            for srow in visible_slack_rows:
+            st.caption(f"Admin / Portal Notifications for `{my_cid}` ({len(portal_notifs)})")
+            for pn in portal_notifs:
+                with st.chat_message("assistant"):
+                    st.caption(f"HR Update • {pn.get('timestamp', '')}")
+                    st.markdown(pn.get("message", ""))
+
+        if slack_rows:
+            st.divider()
+            st.caption(f"Synced Slack `#recruitment-desk` Conversations for `{my_cid}` ({len(slack_rows)})")
+            for srow in slack_rows:
                 ts_label = srow.get("timestamp", "")
                 with st.chat_message("user"):
                     st.caption(f"Slack (`{srow.get('event_type', 'slack')}`) • {ts_label}")
@@ -2977,6 +3058,16 @@ def _render_chat_assistant_tab(eval_today: pd.Timestamp, candidate_user: dict) -
     )
     if user_prompt:
         st.session_state["chat_messages"].append({"role": "user", "text": user_prompt, "tools": []})
+        allowed, guardrail_msg = mcp_client_bridge.check_and_record_message_guardrail(
+            user_key=my_cid,
+            message_text=user_prompt,
+            channel="chatbot",
+        )
+        if not allowed:
+            st.session_state["chat_messages"].append(
+                {"role": "assistant", "text": guardrail_msg, "tools": []}
+            )
+            st.rerun()
         try:
             with st.spinner("Assistant is thinking..."):
                 reply_text, tools_used = run_candidate_agent_turn(
@@ -3388,7 +3479,8 @@ def render_admin_dashboard(
                     _notify_hr_slack_if_configured(
                         f":calendar: Interview scheduled for *{selected_app_id}* "
                         f"({fresh_apps.at[row_idx, 'candidate_name']}) at `{final_interview_val}` "
-                        f"by `{admin_user['username']}`."
+                        f"by `{admin_user['username']}`.",
+                        candidate_id=fresh_apps.at[row_idx, "candidate_id"].strip(),
                     )
                 st.session_state["admin_flash"] = (
                     "success",
@@ -3437,49 +3529,78 @@ def render_admin_dashboard(
             if eval_vacancies_df.empty:
                 st.info("No vacancies to edit.")
             else:
-                role_choices = eval_vacancies_df["role"].tolist()
-                selected_role_raw = st.selectbox(
+                role_id_choices = eval_vacancies_df["role_id_clean"].tolist()
+                selected_role_id = st.selectbox(
                     "Select Vacancy Role",
-                    role_choices,
-                    format_func=lambda r: (
-                        f"{eval_vacancies_df.loc[eval_vacancies_df['role'] == r, 'role_id'].iloc[0]} — {r}"
+                    role_id_choices,
+                    format_func=lambda rid: (
+                        f"{rid} — {eval_vacancies_df.loc[eval_vacancies_df['role_id_clean'] == rid, 'role_clean'].iloc[0]} "
+                        f"[{eval_vacancies_df.loc[eval_vacancies_df['role_id_clean'] == rid, 'computed_status'].iloc[0]}]"
                     ),
                     key="admin_edit_vacancy_role",
                 )
-                vac_row = eval_vacancies_df[eval_vacancies_df["role"] == selected_role_raw].iloc[0]
-                curr_vac_status = vac_row["status"].strip().lower()
-                vac_status_idx = 0 if curr_vac_status == "open" else 1
+                vac_row = eval_vacancies_df[eval_vacancies_df["role_id_clean"] == selected_role_id].iloc[0]
+                curr_vac_status = vac_row["status_clean"].lower()
+                vac_status_choices = ["open", "available", "closed"]
+                if curr_vac_status in {"open", "opened"}:
+                    vac_status_idx = 0
+                elif curr_vac_status in {"available", "active"}:
+                    vac_status_idx = 1
+                else:
+                    vac_status_idx = 2
 
-                with st.form(f"admin_edit_vacancy_form_{selected_role_raw}"):
-                    st.caption(f"Role ID: `{vac_row['role_id'].strip()}`")
-                    updated_status = st.selectbox("Status", ["open", "closed"], index=vac_status_idx)
+                st.caption(
+                    f"Effective status for candidates: **`{vac_row['computed_status']}`** "
+                    f"({vac_row['reason']})"
+                )
+
+                with st.form(f"admin_edit_vacancy_form_{selected_role_id}"):
+                    st.caption(f"Role ID: `{selected_role_id}`")
+                    updated_status = st.selectbox("Status", vac_status_choices, index=vac_status_idx)
                     updated_closes = st.text_input(
                         "Closes / Status Text",
-                        value=vac_row["closes"].strip(),
-                        placeholder="e.g., 20 December or filled on 10 November",
+                        value=vac_row["closes_clean"],
+                        placeholder="e.g., 15 January 2027 or Open until filled",
                     )
                     updated_jd = st.text_area(
                         "Detailed Job Description",
-                        value=vac_row["description"].strip(),
+                        value=vac_row["description_clean"],
                         height=150,
                     )
                     save_vac_btn = st.form_submit_button("Update Vacancy", type="primary")
 
                 if save_vac_btn:
                     fresh_vac = load_csv(VACANCIES_PATH, VACANCIES_COLUMNS)
-                    mask = fresh_vac["role"] == selected_role_raw
+                    mask = fresh_vac["role_id"].str.strip() == selected_role_id
                     if mask.any():
                         row_idx = fresh_vac.index[mask][0]
-                        fresh_vac.at[row_idx, "role"] = fresh_vac.at[row_idx, "role"].strip()
-                        fresh_vac.at[row_idx, "status"] = updated_status
-                        fresh_vac.at[row_idx, "closes"] = updated_closes.strip()
+                        role_clean_name = fresh_vac.at[row_idx, "role"].strip()
+                        orig_closes = vac_row["closes_clean"]
+                        final_closes = updated_closes.strip()
+                        auto_extended_msg = ""
+
+                        # If admin sets status to open/available but left a past deadline or 'filled' text,
+                        # automatically advance closing text so candidates immediately see the vacancy as open.
+                        if updated_status.lower() in OPEN_VACANCY_STATUSES:
+                            parsed_new_close = _parse_vacancy_closing_date(final_closes, eval_today)
+                            is_expired_date = pd.notna(parsed_new_close) and parsed_new_close < eval_today
+                            looks_filled = "filled" in final_closes.lower()
+                            if (is_expired_date and final_closes == orig_closes) or looks_filled:
+                                final_closes = (eval_today + timedelta(days=14)).strftime("%d %B %Y")
+                                auto_extended_msg = (
+                                    f" Closing date automatically updated to **{final_closes}** so candidates can apply."
+                                )
+
+                        fresh_vac.at[row_idx, "role"] = role_clean_name
+                        fresh_vac.at[row_idx, "status"] = updated_status.strip().lower()
+                        fresh_vac.at[row_idx, "closes"] = final_closes
                         fresh_vac.at[row_idx, "description"] = (
-                            updated_jd.strip() or _default_jd_for_role(selected_role_raw)
+                            updated_jd.strip() or _default_jd_for_role(role_clean_name)
                         )
                         save_csv(fresh_vac, VACANCIES_PATH, VACANCIES_COLUMNS)
                         st.session_state["admin_flash"] = (
                             "success",
-                            f"Vacancy **{selected_role_raw.strip()}** (`{vac_row['role_id'].strip()}`) updated.",
+                            f"Vacancy **{role_clean_name}** (`{selected_role_id}`) updated to `{updated_status}`.{auto_extended_msg}",
                         )
                         st.rerun()
 
@@ -3487,10 +3608,10 @@ def render_admin_dashboard(
             st.markdown("#### Add New Vacancy")
             with st.form("admin_add_vacancy_form", clear_on_submit=True):
                 new_role = st.text_input("Role Title *", placeholder="e.g., Backend Engineer")
-                new_vac_status = st.selectbox("Initial Status", ["open", "closed"])
+                new_vac_status = st.selectbox("Initial Status", ["open", "available", "closed"])
                 new_closes = st.text_input(
                     "Closes / Reason Text *",
-                    placeholder="e.g., 20 December",
+                    placeholder="e.g., 15 January 2027",
                 )
                 new_jd = st.text_area(
                     "Detailed Job Description",

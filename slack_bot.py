@@ -353,6 +353,23 @@ def handle_user_query(
 
     auth_cid = cand_info["candidate_id"]
 
+    allowed, guardrail_msg = mcp_client_bridge.check_and_record_message_guardrail(
+        user_key=auth_cid,
+        message_text=clean_text,
+        channel="slack",
+    )
+    if not allowed:
+        _log_slack_activity(
+            event_type,
+            channel,
+            user_id,
+            auth_cid,
+            clean_text or "(empty)",
+            guardrail_msg,
+            [],
+        )
+        return guardrail_msg
+
     if not clean_text:
         reply_text = (
             f"Hi *{cand_info['name']}* (`{auth_cid}`, `{cand_info['email']}`)! "

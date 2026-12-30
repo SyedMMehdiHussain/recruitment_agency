@@ -19,3 +19,5 @@ candidate_users.csv
 email_logs.csv
 slack_activity.csv
 slack_sessions.csv
+chat_guardrails.csv
+portal_notifications.csv

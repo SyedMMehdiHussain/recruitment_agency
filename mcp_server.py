@@ -56,6 +56,7 @@ WITHDRAWAL_REQUESTS_COLUMNS = [
 
 TERMINAL_STATUSES = {"hired", "rejected", "withdrawn"}
 SLOT_HOLDING_STATUSES = {"shortlisted", "interview_scheduled"}
+OPEN_VACANCY_STATUSES = {"open", "opened", "available", "active"}
 
 
 def _load_csv_safe(path: Path, columns: list[str]) -> pd.DataFrame:
@@ -102,8 +103,28 @@ def _normalize_slot_string(raw_value: str) -> str:
     return text
 
 
-def _notify_slack_hr(text: str) -> dict[str, Any]:
-    """Post an optional HR notification to SLACK_HR_CHANNEL_ID if configured."""
+def _candidate_has_used_slack_chat(candidate_id: str) -> bool:
+    """Return True only if the candidate has sent inbound chat messages via Slack."""
+    cid_low = (candidate_id or "").strip().lower()
+    if not cid_low:
+        return False
+    act_path = _data_dir() / "slack_activity.csv"
+    if not act_path.exists() or act_path.stat().st_size == 0:
+        return False
+    df = pd.read_csv(act_path, dtype=str, keep_default_na=False)
+    if "candidate_id" not in df.columns or "event_type" not in df.columns:
+        return False
+    inbound = {"channel_message", "channel_mention", "dm", "app_mention"}
+    mask = (df["candidate_id"].str.strip().str.lower() == cid_low) & (
+        df["event_type"].str.strip().str.lower().isin(inbound)
+    )
+    return bool(mask.any())
+
+
+def _notify_slack_hr(text: str, candidate_id: str = "") -> dict[str, Any]:
+    """Post an optional HR notification to SLACK_HR_CHANNEL_ID if candidate used Slack chat."""
+    if candidate_id and not _candidate_has_used_slack_chat(candidate_id):
+        return {"sent": False, "reason": "Candidate has not used Slack chat"}
     load_dotenv(BASE_DIR / ".env")
     bot_token = os.getenv("SLACK_BOT_TOKEN", "").strip()
     hr_channel = os.getenv("SLACK_HR_CHANNEL_ID", "").strip()
@@ -267,16 +288,27 @@ def get_candidate(candidate_id: str, auth_candidate_id: str = "") -> dict[str, A
         return {"error": str(exc)}
 
 
+def _parse_closing_date(closes_text: str, eval_today: pd.Timestamp) -> pd.Timestamp:
+    """Parse vacancy closing date with year support and Dec->Jan rollover handling."""
+    clean = (closes_text or "").strip()
+    if not clean:
+        return pd.NaT
+    if re.search(r"\b\d{4}\b", clean):
+        return pd.to_datetime(clean, errors="coerce")
+    parsed = pd.to_datetime(f"{clean} {eval_today.year}", errors="coerce")
+    if pd.notna(parsed) and eval_today.month == 12 and parsed.month <= 2:
+        next_year = pd.to_datetime(f"{clean} {eval_today.year + 1}", errors="coerce")
+        if pd.notna(next_year):
+            return next_year
+    return parsed
+
+
 def _evaluate_vacancy_row(row: pd.Series, eval_today: pd.Timestamp) -> dict[str, Any]:
     raw_status = row["status"].strip()
     closes_text = row["closes"].strip()
-    parsed_date = (
-        pd.to_datetime(f"{closes_text} {eval_today.year}", errors="coerce")
-        if closes_text
-        else pd.NaT
-    )
+    parsed_date = _parse_closing_date(closes_text, eval_today)
 
-    if raw_status.lower() == "open":
+    if raw_status.lower() in OPEN_VACANCY_STATUSES:
         if pd.notna(parsed_date) and parsed_date < eval_today:
             computed_status = "closed"
             reason = f"Deadline {closes_text} passed"
@@ -531,7 +563,8 @@ def withdraw_application(candidate_id: str, reason: str, auth_candidate_id: str 
             _notify_slack_hr(
                 f":bell: *Pending Withdrawal Request* for `{created_requests[0]['candidate_id']}` "
                 f"({created_requests[0]['candidate_name']}): {summary}\n"
-                f"Reason: _{clean_reason}_\nApprove or reject in the Admin Dashboard."
+                f"Reason: _{clean_reason}_\nApprove or reject in the Admin Dashboard.",
+                candidate_id=created_requests[0]["candidate_id"],
             )
 
         return {
