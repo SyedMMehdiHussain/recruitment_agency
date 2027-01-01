@@ -11,6 +11,7 @@ import secrets
 import smtplib
 import subprocess
 import sys
+import zipfile
 from datetime import datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
@@ -38,6 +39,7 @@ EMAIL_LOGS_PATH = BASE_DIR / "email_logs.csv"
 SLACK_ACTIVITY_PATH = BASE_DIR / "slack_activity.csv"
 SLACK_SESSIONS_PATH = BASE_DIR / "slack_sessions.csv"
 PORTAL_NOTIFICATIONS_PATH = BASE_DIR / "portal_notifications.csv"
+CANDIDATE_STATUS_LOGS_PATH = BASE_DIR / "candidate_status_logs.csv"
 SLACK_BOT_PATH = BASE_DIR / "slack_bot.py"
 SLACK_PID_FILE = BASE_DIR / ".slack_bot.pid"
 SLACK_LOG_FILE = BASE_DIR / "slack_bot.log"
@@ -95,6 +97,20 @@ SLACK_ACTIVITY_COLUMNS = [
 ]
 SLACK_SESSIONS_COLUMNS = ["slack_user_id", "candidate_id", "email", "name", "logged_in_at"]
 PORTAL_NOTIFICATIONS_COLUMNS = ["timestamp", "candidate_id", "source", "message", "tools_used"]
+CANDIDATE_STATUS_LOGS_COLUMNS = [
+    "log_id",
+    "timestamp",
+    "candidate_id",
+    "candidate_name",
+    "application_id",
+    "role_applied",
+    "old_status",
+    "new_status",
+    "interview_date",
+    "changed_by",
+    "source",
+    "details",
+]
 
 # Pipeline: submitted -> under_review -> shortlisted / rejected -> interview_scheduled -> hired / rejected
 PIPELINE_STAGES = [
@@ -691,6 +707,7 @@ def _migrate_candidate_id_prefixes() -> None:
         (EMAIL_LOGS_PATH, EMAIL_LOGS_COLUMNS),
         (SLACK_ACTIVITY_PATH, SLACK_ACTIVITY_COLUMNS),
         (SLACK_SESSIONS_PATH, SLACK_SESSIONS_COLUMNS),
+        (CANDIDATE_STATUS_LOGS_PATH, CANDIDATE_STATUS_LOGS_COLUMNS),
     ]
     for path, cols in csv_targets:
         if not path.exists() or path.stat().st_size == 0:
@@ -880,6 +897,7 @@ def ensure_csv_files() -> None:
         (SLACK_ACTIVITY_PATH, SLACK_ACTIVITY_COLUMNS, []),
         (SLACK_SESSIONS_PATH, SLACK_SESSIONS_COLUMNS, []),
         (PORTAL_NOTIFICATIONS_PATH, PORTAL_NOTIFICATIONS_COLUMNS, []),
+        (CANDIDATE_STATUS_LOGS_PATH, CANDIDATE_STATUS_LOGS_COLUMNS, []),
     ]
     for path, columns, seed_rows in specs:
         if not path.exists():
@@ -973,6 +991,238 @@ def parse_cv_bytes(filename: str, raw_bytes: bytes) -> str:
         except UnicodeDecodeError:
             continue
     return raw_bytes.decode("utf-8", errors="replace").strip()
+
+
+MAX_CV_FILE_BYTES = 10 * 1024 * 1024  # 10 MB
+DANGEROUS_EXTENSIONS = {
+    ".exe", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh",
+    ".sh", ".dll", ".scr", ".pif", ".msi", ".jar", ".hta", ".com", ".cpl", ".msc",
+    ".reg", ".php", ".py", ".rb", ".pl", ".html", ".htm", ".svg",
+}
+ALLOWED_CV_EXTENSIONS = {".pdf", ".docx", ".txt", ".md"}
+
+CV_STRONG_HEADERS = {
+    "curriculum vitae", "resume", "work experience", "professional experience",
+    "experience", "employment history", "work history", "education", "academic background",
+    "skills", "technical skills", "core competencies", "projects", "certifications",
+    "achievements", "publications", "career objective", "professional summary", "summary",
+    "qualification", "qualifications", "internship", "internships", "references",
+}
+CV_CREDENTIAL_TERMS = {
+    "bachelor", "master", "phd", "b.sc", "bsc", "bs", "m.sc", "msc", "ms", "mba",
+    "university", "college", "institute", "cgpa", "gpa", "degree", "diploma",
+    "responsibilities", "developed", "engineered", "managed", "designed", "implemented",
+    "python", "java", "javascript", "sql", "react", "docker", "excel", "recruitment",
+}
+NON_CV_DOC_TERMS = {
+    "invoice number", "invoice #", "amount due", "billing address", "subtotal",
+    "tax total", "purchase order", "receipt no", "bank statement", "account balance",
+    "import ", "public static void", "def ", "<!doctype html", "<html",
+}
+
+
+def scan_uploaded_cv_file(filename: str, raw_bytes: bytes) -> dict:
+    """Scan an uploaded file for malware/spoofing threats and verify it is a genuine CV/Resume."""
+    clean_name = (filename or "").strip()
+    suffixes = [s.lower() for s in Path(clean_name).suffixes]
+    ext = suffixes[-1] if suffixes else ""
+    threats: list[str] = []
+
+    if not clean_name or ext not in ALLOWED_CV_EXTENSIONS:
+        threats.append(
+            f"Unsupported or disallowed file extension `{ext or '(none)'}`. "
+            "Only PDF, DOCX, TXT, and MD files are allowed."
+        )
+    if any(s in DANGEROUS_EXTENSIONS for s in suffixes):
+        threats.append(f"Executable or script extension detected in `{clean_name}`.")
+
+    if not raw_bytes:
+        threats.append("Uploaded file is empty (0 bytes).")
+    elif len(raw_bytes) > MAX_CV_FILE_BYTES:
+        threats.append(
+            f"File exceeds maximum allowed size ({len(raw_bytes) / (1024 * 1024):.1f} MB > 10 MB)."
+        )
+
+    # Signature / binary executable header checks across every extension
+    head = raw_bytes[:64]
+    if head.startswith(b"MZ"):
+        threats.append("Windows executable binary signature (`MZ`) detected inside file.")
+    elif head.startswith(b"\x7fELF"):
+        threats.append("Linux ELF executable signature detected inside file.")
+    elif head[:4] in {b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"}:
+        threats.append("Mach-O executable signature detected inside file.")
+    elif head.lstrip().startswith(b"#!"):
+        threats.append("Shell/script shebang (`#!`) detected inside file.")
+    elif head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+        threats.append("Legacy OLE compound binary (potential macro container) disguised as CV.")
+
+    if not threats and ext == ".pdf":
+        if b"%PDF-" not in raw_bytes[:1024]:
+            threats.append("Invalid PDF header: file does not start with `%PDF-` magic signature.")
+        pdf_suspicious_tokens = [
+            (b"/JavaScript", "Embedded `/JavaScript` action in PDF"),
+            (b"/JS", "Embedded `/JS` script action in PDF"),
+            (b"/OpenAction", "Automatic `/OpenAction` trigger in PDF"),
+            (b"/Launch", "External `/Launch` command execution in PDF"),
+            (b"/EmbeddedFile", "Hidden `/EmbeddedFile` payload in PDF"),
+            (b"/RichMedia", "Embedded `/RichMedia` flash/media object in PDF"),
+            (b"/SubmitForm", "Unauthorized `/SubmitForm` network action in PDF"),
+            (b"/GoToR", "Remote `/GoToR` file launch action in PDF"),
+            (b"/ImportData", "External `/ImportData` action in PDF"),
+        ]
+        raw_lower = raw_bytes.lower()
+        for token, desc in pdf_suspicious_tokens:
+            if re.search(rb"(?<![a-z0-9])" + re.escape(token.lower()) + rb"(?![a-z0-9])", raw_lower):
+                threats.append(desc)
+        if re.search(rb"(javascript|vbscript|data:text/html)\s*:", raw_lower):
+            threats.append("Suspicious script URI (`javascript:` / `vbscript:`) inside PDF.")
+
+    elif not threats and ext == ".docx":
+        if not raw_bytes[:4].startswith(b"PK\x03\x04"):
+            threats.append("Invalid DOCX archive signature (spoofed `.docx` extension).")
+        else:
+            try:
+                with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+                    names = zf.namelist()
+                    total_uncompressed = sum(info.file_size for info in zf.infolist())
+                    if total_uncompressed > 50 * 1024 * 1024:
+                        threats.append("ZIP bomb / oversized archive structure inside DOCX.")
+                    if "word/document.xml" not in names:
+                        threats.append("Missing `word/document.xml` in DOCX archive.")
+                    for member in names:
+                        mlow = member.lower()
+                        if "vbaproject" in mlow or mlow.endswith(".bin") or "activex" in mlow or "embeddings/" in mlow:
+                            threats.append(f"Unsafe embedded/macro component (`{member}`) inside DOCX.")
+                        if mlow.endswith((".xml", ".rels")):
+                            xml_bytes = zf.read(member)[:500_000]
+                            xml_low = xml_bytes.lower()
+                            if b"<!entity" in xml_low or b"<!doctype" in xml_low:
+                                threats.append(f"XML External Entity (`<!ENTITY` / `<!DOCTYPE`) payload in `{member}`.")
+                            if b'targetmode="external"' in xml_low and re.search(
+                                rb'target\s*=\s*["\']\s*(?:file:|javascript:|vbscript:|\\\\)', xml_low
+                            ):
+                                threats.append(f"Dangerous external URI relationship in `{member}`.")
+            except zipfile.BadZipFile:
+                threats.append("Corrupted or malformed DOCX ZIP container.")
+
+    elif not threats and ext in {".txt", ".md"}:
+        if b"\x00" in raw_bytes:
+            threats.append("Binary null bytes detected inside plain-text file.")
+        decoded_low = raw_bytes.decode("utf-8", errors="ignore").lower()
+        script_patterns = [
+            (r"<\s*script\b", "HTML `<script>` tag detected"),
+            (r"<\s*iframe\b", "HTML `<iframe>` tag detected"),
+            (r"\bon(error|load|click|mouseover)\s*=", "Inline HTML/JS event handler detected"),
+            (r"\b(powershell(\.exe)?|invoke-expression|iex\s*\(|cmd\.exe|/bin/sh|/bin/bash)\b", "Shell command payload detected"),
+            (r"\b(eval|exec|__import__|os\.system|subprocess\.run)\s*\(", "Executable code snippet detected"),
+        ]
+        for pat, desc in script_patterns:
+            if re.search(pat, decoded_low):
+                threats.append(desc)
+
+    if threats:
+        return {
+            "ok": False,
+            "safe": False,
+            "is_cv": False,
+            "threats": threats,
+            "cv_signals": [],
+            "extracted_text": "",
+            "reason": "Security scan blocked potential malicious or unsafe file: " + "; ".join(threats),
+        }
+
+    try:
+        extracted_text = parse_cv_bytes(clean_name, raw_bytes)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "safe": False,
+            "is_cv": False,
+            "threats": [f"Parser error ({exc})"],
+            "cv_signals": [],
+            "extracted_text": "",
+            "reason": f"Could not safely parse `{clean_name}`: {exc}",
+        }
+
+    cleaned_text = (extracted_text or "").strip()
+    if not cleaned_text:
+        return {
+            "ok": False,
+            "safe": True,
+            "is_cv": False,
+            "threats": [],
+            "cv_signals": [],
+            "extracted_text": "",
+            "reason": "The uploaded file contains no extractable text (blank or image-only PDF), so it cannot be verified as a CV.",
+        }
+
+    alpha_words = re.findall(r"[a-zA-Z]{2,}", cleaned_text)
+    if len(cleaned_text) < 80 or len(alpha_words) < 15:
+        return {
+            "ok": False,
+            "safe": True,
+            "is_cv": False,
+            "threats": [],
+            "cv_signals": [],
+            "extracted_text": cleaned_text,
+            "reason": (
+                f"File `{clean_name}` does not look like a complete CV "
+                f"(only {len(alpha_words)} words extracted; please upload a detailed resume/CV)."
+            ),
+        }
+
+    norm_low = re.sub(r"\s+", " ", cleaned_text.lower())
+    header_hits = [h for h in CV_STRONG_HEADERS if re.search(r"(?<![a-z])" + re.escape(h) + r"(?![a-z])", norm_low)]
+    cred_hits = [c for c in CV_CREDENTIAL_TERMS if re.search(r"(?<![a-z0-9.])" + re.escape(c) + r"(?![a-z0-9])", norm_low)]
+    has_email = bool(re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", cleaned_text))
+    has_phone = bool(re.search(r"(?:\+?\d[\d\s().-]{7,}\d)", cleaned_text))
+    has_year_span = bool(re.search(r"\b(19|20)\d{2}\s*(?:-|–|to)\s*(?:(19|20)\d{2}|present|current)\b", norm_low))
+    has_profile_link = any(dom in norm_low for dom in ("linkedin.com", "github.com", "portfolio"))
+    non_cv_hits = [n for n in NON_CV_DOC_TERMS if n in norm_low]
+
+    cv_signals: list[str] = []
+    if header_hits:
+        cv_signals.append(f"CV sections ({', '.join(header_hits[:4])})")
+    if cred_hits:
+        cv_signals.append(f"career/education/skill terms ({len(cred_hits)})")
+    if has_email:
+        cv_signals.append("email contact")
+    if has_phone:
+        cv_signals.append("phone number")
+    if has_year_span:
+        cv_signals.append("timeline dates")
+    if has_profile_link:
+        cv_signals.append("LinkedIn/GitHub link")
+
+    score = len(header_hits) * 2 + min(len(cred_hits), 4) + (2 if has_email else 0) + (1 if has_phone else 0) + (2 if has_year_span else 0) + (1 if has_profile_link else 0)
+    is_cv = (len(header_hits) >= 1 and score >= 4) or (score >= 6)
+    if non_cv_hits and len(header_hits) < 2:
+        is_cv = False
+
+    if not is_cv:
+        non_cv_note = f" (detected non-CV document markers: {', '.join(non_cv_hits[:3])})" if non_cv_hits else ""
+        return {
+            "ok": False,
+            "safe": True,
+            "is_cv": False,
+            "threats": [],
+            "cv_signals": cv_signals,
+            "extracted_text": cleaned_text,
+            "reason": (
+                f"File `{clean_name}` passed malware checks but does not appear to be a valid CV/Resume{non_cv_note}. "
+                "Please upload a CV containing standard sections (e.g., Experience, Education, Skills, Contact details)."
+            ),
+        }
+
+    return {
+        "ok": True,
+        "safe": True,
+        "is_cv": True,
+        "threats": [],
+        "cv_signals": cv_signals,
+        "extracted_text": cleaned_text,
+        "reason": f"Scanner verified `{clean_name}` as safe and a valid CV ({', '.join(cv_signals[:4])}).",
+    }
 
 
 def extract_jd_skills(jd_text: str, role_title: str = "") -> list[str]:
@@ -1400,6 +1650,49 @@ def find_next_available_slot(
 # ---------------------------------------------------------------------------
 # Withdrawal Request Helpers (Admin-Only Approval)
 # ---------------------------------------------------------------------------
+def log_candidate_status_change(
+    candidate_id: str,
+    candidate_name: str,
+    application_id: str,
+    role_applied: str,
+    old_status: str,
+    new_status: str,
+    admin_username: str,
+    interview_date: str = "",
+    source: str = "admin_pipeline",
+    details: str = "",
+) -> dict:
+    """Persist an admin-side candidate status change entry into candidate_status_logs.csv."""
+    logs_df = load_csv(CANDIDATE_STATUS_LOGS_PATH, CANDIDATE_STATUS_LOGS_COLUMNS)
+    next_num = _max_trailing_number(logs_df["log_id"], default=0) + 1
+    record = {
+        "log_id": f"LOG-{next_num:03d}",
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "candidate_id": (candidate_id or "").strip(),
+        "candidate_name": (candidate_name or "").strip(),
+        "application_id": (application_id or "").strip(),
+        "role_applied": (role_applied or "").strip(),
+        "old_status": (old_status or "").strip(),
+        "new_status": (new_status or "").strip(),
+        "interview_date": (interview_date or "").strip(),
+        "changed_by": (admin_username or "").strip(),
+        "source": (source or "admin_pipeline").strip(),
+        "details": (details or "").strip(),
+    }
+    logs_df = pd.concat([logs_df, pd.DataFrame([record])], ignore_index=True)
+    save_csv(logs_df, CANDIDATE_STATUS_LOGS_PATH, CANDIDATE_STATUS_LOGS_COLUMNS)
+    return record
+
+
+def load_candidate_status_logs(candidate_id: str | None = None) -> pd.DataFrame:
+    """Read admin candidate status change logs, optionally filtered to one candidate_id."""
+    df = load_csv(CANDIDATE_STATUS_LOGS_PATH, CANDIDATE_STATUS_LOGS_COLUMNS)
+    if candidate_id and not df.empty:
+        cid_low = candidate_id.strip().lower()
+        df = df[df["candidate_id"].str.strip().str.lower() == cid_low].copy()
+    return df
+
+
 def submit_withdrawal_request(candidate_id: str, reason: str, application_id: str | None = None) -> dict:
     """Create a pending withdrawal request in withdrawal_requests.csv awaiting admin approval."""
     target_cid = (candidate_id or "").strip().lower()
@@ -1517,12 +1810,26 @@ def review_withdrawal_request(request_id: str, approve: bool, admin_username: st
     cand_payload = {"candidate_id": cid, "name": cand_name, "email": to_email}
 
     if approve:
+        old_app_status = apps_df.at[app_idx, "status"].strip()
         apps_df.at[app_idx, "status"] = "withdrawn"
         apps_df.at[app_idx, "notes"] = append_note(
             apps_df.at[app_idx, "notes"],
-            f"[{today_str}] Withdrawal approved by {admin_username}: {reason}",
+            f"[{today_str}] Withdrawal approved by {admin_username} ({old_app_status} -> withdrawn): {reason}",
         )
         save_csv(apps_df, APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+
+        log_candidate_status_change(
+            candidate_id=cid,
+            candidate_name=cand_name,
+            application_id=aid,
+            role_applied=role_applied,
+            old_status=old_app_status,
+            new_status="withdrawn",
+            admin_username=admin_username,
+            interview_date=apps_df.at[app_idx, "interview_date"].strip(),
+            source="withdrawal_approval",
+            details=f"Approved {request_id}: {reason}",
+        )
 
         requests_df.at[req_idx, "approval_status"] = "approved"
         requests_df.at[req_idx, "reviewed_by"] = admin_username
@@ -1591,6 +1898,18 @@ def review_withdrawal_request(request_id: str, approve: bool, admin_username: st
         candidate_id=cid,
     )
     current_app_status = apps_df.at[app_idx, "status"].strip()
+    log_candidate_status_change(
+        candidate_id=cid,
+        candidate_name=cand_name,
+        application_id=aid,
+        role_applied=role_applied,
+        old_status=current_app_status,
+        new_status=current_app_status,
+        admin_username=admin_username,
+        interview_date=apps_df.at[app_idx, "interview_date"].strip(),
+        source="withdrawal_rejection",
+        details=f"Rejected withdrawal {request_id} (status remained {current_app_status})",
+    )
     if to_email:
         send_applicant_email(
             application_id=aid,
@@ -2269,9 +2588,9 @@ def _render_apply_tab(
                 )
 
         uploaded_cv = st.file_uploader(
-            "Upload CV (PDF, DOCX, or TXT — Optional)",
+            "Upload CV (PDF, DOCX, or TXT — Optional; Scanned for Security & CV Authenticity)",
             type=["pdf", "docx", "txt", "md"],
-            help="Optional at submission; if omitted, we will email you a reminder to upload your CV.",
+            help="Optional at submission; scanned automatically for malware/scripts and verified as a genuine CV.",
         )
         c3, c4 = st.columns([2, 1])
         with c3:
@@ -2346,14 +2665,11 @@ def _render_apply_tab(
 
     if uploaded_cv is not None:
         cv_bytes = uploaded_cv.getvalue()
-        try:
-            cv_text = parse_cv_bytes(uploaded_cv.name, cv_bytes)
-        except Exception as exc:
-            st.error(f"Could not parse uploaded CV '{uploaded_cv.name}': {exc}")
+        scan_result = scan_uploaded_cv_file(uploaded_cv.name, cv_bytes)
+        if not scan_result["ok"]:
+            st.error(scan_result["reason"])
             return
-        if not cv_text.strip():
-            st.error("The uploaded CV appears to be empty or image-only with no extractable text.")
-            return
+        cv_text = scan_result["extracted_text"]
 
         match_result = score_cv_against_jd(cv_text, jd_text, role_selected)
         match_pct = match_result["match_pct"]
@@ -2517,6 +2833,17 @@ def _render_track_modify_tab(
 
     st.dataframe(matches, width="stretch", hide_index=True)
 
+    cand_status_logs = load_candidate_status_logs(my_cid)
+    if not cand_status_logs.empty:
+        with st.expander(f"Admin Status Change History ({len(cand_status_logs)})"):
+            st.dataframe(
+                cand_status_logs.iloc[::-1][
+                    ["log_id", "timestamp", "application_id", "old_status", "new_status", "interview_date", "changed_by", "details"]
+                ],
+                width="stretch",
+                hide_index=True,
+            )
+
     st.markdown("#### Modify Application")
     app_options = matches["application_id"].tolist()
     selected_app_id = st.selectbox(
@@ -2553,7 +2880,7 @@ def _render_track_modify_tab(
     with st.form("candidate_modify_form"):
         if action == "Upload CV":
             later_cv = st.file_uploader(
-                "Upload CV (PDF, DOCX, or TXT) *",
+                "Upload CV (PDF, DOCX, or TXT — Scanned for Security & CV Authenticity) *",
                 type=["pdf", "docx", "txt", "md"],
                 key="track_upload_cv_file",
             )
@@ -2629,14 +2956,11 @@ def _render_track_modify_tab(
                 st.error("Please choose a CV file to upload.")
                 return
             cv_bytes = later_cv.getvalue()
-            try:
-                cv_text = parse_cv_bytes(later_cv.name, cv_bytes)
-            except Exception as exc:
-                st.error(f"Could not parse uploaded CV '{later_cv.name}': {exc}")
+            scan_result = scan_uploaded_cv_file(later_cv.name, cv_bytes)
+            if not scan_result["ok"]:
+                st.error(scan_result["reason"])
                 return
-            if not cv_text.strip():
-                st.error("The uploaded CV appears to be empty or image-only with no extractable text.")
-                return
+            cv_text = scan_result["extracted_text"]
             st.session_state["candidate_pending_mod"] = {
                 "candidate_id": my_cid,
                 "application_id": selected_app_id,
@@ -3501,7 +3825,8 @@ def render_admin_dashboard(
                     )
                     st.stop()
 
-                final_interview_val = fresh_apps.at[row_idx, "interview_date"].strip()
+                old_interview_val = fresh_apps.at[row_idx, "interview_date"].strip()
+                final_interview_val = old_interview_val
                 if new_status in SLOT_HOLDING_STATUSES:
                     slot_str = f"{sched_date.strftime('%Y-%m-%d')} {sched_time}"
                     conflict = find_slot_conflict(fresh_apps, slot_str, exclude_app_id=selected_app_id)
@@ -3513,16 +3838,47 @@ def render_admin_dashboard(
                         st.stop()
                     final_interview_val = slot_str
 
+                cid_changed = fresh_apps.at[row_idx, "candidate_id"].strip()
+                cname_changed = fresh_apps.at[row_idx, "candidate_name"].strip()
+                role_changed = fresh_apps.at[row_idx, "role_applied"].strip()
+                updated_notes_val = new_notes.strip()
+                status_did_change = new_status.strip().lower() != latest_status
+                slot_did_change = final_interview_val != old_interview_val
+
+                if status_did_change or slot_did_change:
+                    now_log_ts = datetime.now().strftime("%Y-%m-%d %H:%M")
+                    slot_note = f" | slot: {final_interview_val}" if final_interview_val else ""
+                    audit_entry = (
+                        f"[{now_log_ts}] Admin ({admin_user['username']}) updated status: "
+                        f"{latest_status} -> {new_status}{slot_note}"
+                    )
+                    updated_notes_val = append_note(updated_notes_val, audit_entry)
+
                 fresh_apps.at[row_idx, "status"] = new_status
                 fresh_apps.at[row_idx, "interview_date"] = final_interview_val
-                fresh_apps.at[row_idx, "notes"] = new_notes.strip()
+                fresh_apps.at[row_idx, "notes"] = updated_notes_val
                 save_csv(fresh_apps, APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+
+                if status_did_change or slot_did_change:
+                    log_candidate_status_change(
+                        candidate_id=cid_changed,
+                        candidate_name=cname_changed,
+                        application_id=selected_app_id,
+                        role_applied=role_changed,
+                        old_status=latest_status,
+                        new_status=new_status,
+                        admin_username=admin_user["username"],
+                        interview_date=final_interview_val,
+                        source="admin_pipeline",
+                        details=updated_notes_val,
+                    )
+
                 if new_status == "interview_scheduled":
                     _notify_hr_slack_if_configured(
                         f":calendar: Interview scheduled for *{selected_app_id}* "
-                        f"({fresh_apps.at[row_idx, 'candidate_name']}) at `{final_interview_val}` "
+                        f"({cname_changed}) at `{final_interview_val}` "
                         f"by `{admin_user['username']}`.",
-                        candidate_id=fresh_apps.at[row_idx, "candidate_id"].strip(),
+                        candidate_id=cid_changed,
                     )
                 st.session_state["admin_flash"] = (
                     "success",
@@ -3530,6 +3886,13 @@ def render_admin_dashboard(
                     + (f" (interview slot: **{final_interview_val}**)." if new_status in SLOT_HOLDING_STATUSES else "."),
                 )
                 st.rerun()
+
+        all_status_logs_df = load_candidate_status_logs()
+        with st.expander(f"Candidate Status Change Audit Logs ({len(all_status_logs_df)})"):
+            if all_status_logs_df.empty:
+                st.caption("No admin status changes have been logged yet.")
+            else:
+                st.dataframe(all_status_logs_df.iloc[::-1], width="stretch", hide_index=True)
 
         email_logs_df = load_csv(EMAIL_LOGS_PATH, EMAIL_LOGS_COLUMNS)
         with st.expander(f"Sent Email Notifications Log ({len(email_logs_df)})"):
@@ -3737,6 +4100,23 @@ def render_admin_dashboard(
             ]
 
         st.dataframe(dir_df, width="stretch", hide_index=True)
+
+        all_cand_logs = load_candidate_status_logs()
+        with st.expander(f"Status Change Logs by Candidate ({len(all_cand_logs)})"):
+            if all_cand_logs.empty:
+                st.caption("No admin status change logs recorded yet.")
+            else:
+                filter_log_cid = st.selectbox(
+                    "Filter Logs by Candidate",
+                    ["All"] + sorted(all_cand_logs["candidate_id"].unique().tolist()),
+                    key="admin_dir_status_log_cid",
+                )
+                shown_logs = (
+                    all_cand_logs
+                    if filter_log_cid == "All"
+                    else all_cand_logs[all_cand_logs["candidate_id"] == filter_log_cid]
+                )
+                st.dataframe(shown_logs.iloc[::-1], width="stretch", hide_index=True)
 
         st.divider()
         st.markdown("#### Forgot Password — Reset & Email Candidate")

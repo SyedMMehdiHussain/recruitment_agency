@@ -21,3 +21,4 @@ slack_activity.csv
 slack_sessions.csv
 chat_guardrails.csv
 portal_notifications.csv
+candidate_status_logs.csv

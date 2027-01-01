@@ -4,6 +4,7 @@ import asyncio
 import csv
 import json
 import os
+import re
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -240,6 +241,18 @@ _CONFIRMATION_PHRASES = {
     "please proceed",
     "approved",
     "approve",
+    "haan",
+    "han",
+    "ji",
+    "ji haan",
+    "theek hai",
+    "thik hai",
+    "bilkul",
+    "kar do",
+    "kardo",
+    "kar dein",
+    "kardein",
+    "manzoor",
 }
 _CANCELLATION_PHRASES = {
     "no",
@@ -256,7 +269,40 @@ _CANCELLATION_PHRASES = {
     "do not",
     "no thanks",
     "decline",
+    "nahi",
+    "na",
+    "mat karo",
+    "mat karein",
+    "rehne do",
+    "rehnde",
+    "mansookh",
 }
+
+_ROMAN_URDU_MARKERS = {
+    "kya", "hai", "hain", "mera", "meri", "mere", "apna", "apni", "apne",
+    "aap", "tum", "kaise", "kaisa", "kaisi", "kahan", "kab", "kyun", "kion",
+    "nahi", "nhi", "haan", "han", "ji", "shukriya", "madad", "batao", "batain",
+    "batayein", "btayen", "karein", "karo", "karna", "karni", "chahiye", "chahta",
+    "chahti", "sakta", "sakti", "hogaya", "hoga", "hogi", "kardo", "karwa",
+    "assalam", "salam", "khali", "naukri", "mulazmat", "waqt", "tareekh",
+    "maloom", "dekhna", "bhejo", "bhej", "tabdeel", "badal", "wapis", "wapas",
+    "darkhwast", "darj", "mujhe", "mujh", "hum", "yeh", "woh", "abhi",
+    "kitni", "kitne", "konsi", "konse", "kaun", "zaroor", "acha", "theek",
+}
+
+
+def _looks_like_urdu_or_roman_urdu(text: str) -> bool:
+    """Detect Arabic/Urdu script or common Roman Urdu vocabulary."""
+    raw = text or ""
+    if re.search(r"[\u0600-\u06FF]", raw):
+        return True
+    tokens = set(re.findall(r"[a-zA-Z]+", raw.lower()))
+    return len(tokens & _ROMAN_URDU_MARKERS) >= 2 or bool(tokens & {"kya", "shukriya", "tareekh", "tabdeel", "batayein", "darkhwast", "naukri", "mulazmat"})
+
+
+def _contains_devanagari(text: str) -> bool:
+    """Return True if text contains Hindi/Devanagari characters."""
+    return bool(re.search(r"[\u0900-\u097F]", text or ""))
 
 
 def _normalize_short_reply(text: str) -> str:
@@ -611,6 +657,15 @@ async def _async_run_mcp_gemini_turn(
             "`candidates.csv` before viewing or modifying any candidate or application."
         )
 
+    _urdu_focus = _looks_like_urdu_or_roman_urdu(user_message)
+    urdu_directive = (
+        " ACTIVE LANGUAGE OVERRIDE: The user just wrote in Urdu / Roman Urdu. "
+        "Respond strictly in Roman Urdu (if they used Latin script) or Urdu script (اردو) ONLY. "
+        "NEVER output Hindi / Devanagari characters or Hindi vocabulary."
+        if _urdu_focus
+        else ""
+    )
+
     system_instruction = (
         f"You are the Recruitment Desk Assistant connected via MCP to mcp_server.py. "
         f"Today's evaluation date is {eval_date_str}. {auth_instruction} "
@@ -624,7 +679,13 @@ async def _async_run_mcp_gemini_turn(
         "question summarizing the exact change (e.g., skill name, new interview date & time, or withdrawal reason) "
         "and wait for their explicit confirmation (`yes` / `confirm`). Never report a change as done without confirmation. "
         "5) TASK COMPLETION MESSAGE: Once a confirmed change succeeds, always respond clearly with a "
-        "`Task Completed:` confirmation stating exactly what was updated."
+        "`Task Completed:` confirmation stating exactly what was updated. "
+        "6) URDU / ROMAN URDU ONLY (NO HINDI): If the user writes in Roman Urdu or Urdu script, stay focused strictly "
+        "on Roman Urdu or Urdu (اردو) only—reply in Roman Urdu when they write in Roman Urdu, or Urdu script when they "
+        "write in Urdu script. NEVER use Hindi / Devanagari script or Sanskritized Hindi words (such as dhanyavaad, "
+        "kripaya, aavedan, shubhkamnayein, namaste); use natural Urdu/Roman Urdu words (such as shukriya, meharbani, "
+        "darkhwast, tareekh, maloomat, assalam-o-alaikum)."
+        f"{urdu_directive}"
     )
 
     tool_logs: list[dict[str, Any]] = []
@@ -687,6 +748,31 @@ async def _async_run_mcp_gemini_turn(
 
                 if not response.function_calls:
                     final_reply = response.text or confirmation_fallback_text or "Done."
+                    if _contains_devanagari(final_reply):
+                        rewrite_prompt = updated_history + [
+                            types.Content(
+                                role="user",
+                                parts=[
+                                    types.Part.from_text(
+                                        text=(
+                                            "Your previous reply contained Hindi/Devanagari script. Rewrite the exact same "
+                                            "factual answer strictly in Roman Urdu (Latin script) or Urdu script ONLY, with zero Hindi/Devanagari."
+                                        )
+                                    )
+                                ],
+                            )
+                        ]
+                        try:
+                            rewrite_resp = await asyncio.to_thread(
+                                _generate_content_with_fallback,
+                                client,
+                                rewrite_prompt,
+                                types.GenerateContentConfig(system_instruction=system_instruction),
+                            )
+                            if (rewrite_resp.text or "").strip() and not _contains_devanagari(rewrite_resp.text):
+                                final_reply = rewrite_resp.text.strip()
+                        except Exception:
+                            pass
                     if confirmation_fallback_text and "?" not in final_reply and "confirm" not in final_reply.lower():
                         final_reply = confirmation_fallback_text
                     if executed_mutating_pairs:
