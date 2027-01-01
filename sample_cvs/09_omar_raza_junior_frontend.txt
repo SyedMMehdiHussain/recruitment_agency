@@ -1,0 +1,18 @@
+CURRICULUM VITAE - OMAR RAZA
+============================
+Email: omar.raza.jr@example.com | Phone: +92 315 2233441
+Location: Rawalpindi, Pakistan
+
+Career Objective:
+Junior Web Designer seeking an entry-level frontend role to apply HTML, CSS, and WordPress skills.
+
+Skills:
+HTML5, CSS3, Bootstrap, WordPress, Figma, Basic JavaScript, Adobe Photoshop
+
+Work Experience:
+Web Design Intern | CreativeSpark Agency (2025 - 2026)
+- Designed landing page mockups in Figma and implemented static pages with HTML5 and CSS3.
+- Assisted with WordPress theme customization and responsive layout adjustments.
+
+Education:
+Bachelor of Science in Information Technology, Arid Agriculture University (2021 - 2025)

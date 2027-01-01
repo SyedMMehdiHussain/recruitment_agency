@@ -35,11 +35,13 @@ WITHDRAWALS_PATH = BASE_DIR / "withdrawals.csv"
 ADMIN_USERS_PATH = BASE_DIR / "admin_users.csv"
 CANDIDATE_USERS_PATH = BASE_DIR / "candidate_users.csv"
 WITHDRAWAL_REQUESTS_PATH = BASE_DIR / "withdrawal_requests.csv"
+RESCHEDULE_REQUESTS_PATH = BASE_DIR / "reschedule_requests.csv"
 EMAIL_LOGS_PATH = BASE_DIR / "email_logs.csv"
 SLACK_ACTIVITY_PATH = BASE_DIR / "slack_activity.csv"
 SLACK_SESSIONS_PATH = BASE_DIR / "slack_sessions.csv"
 PORTAL_NOTIFICATIONS_PATH = BASE_DIR / "portal_notifications.csv"
 CANDIDATE_STATUS_LOGS_PATH = BASE_DIR / "candidate_status_logs.csv"
+AUTOMATION_CONFIG_PATH = BASE_DIR / "automation_config.json"
 SLACK_BOT_PATH = BASE_DIR / "slack_bot.py"
 SLACK_PID_FILE = BASE_DIR / ".slack_bot.pid"
 SLACK_LOG_FILE = BASE_DIR / "slack_bot.log"
@@ -69,6 +71,20 @@ WITHDRAWAL_REQUESTS_COLUMNS = [
     "candidate_id",
     "candidate_name",
     "role_applied",
+    "reason",
+    "requested_at",
+    "approval_status",
+    "reviewed_by",
+    "reviewed_at",
+]
+RESCHEDULE_REQUESTS_COLUMNS = [
+    "request_id",
+    "application_id",
+    "candidate_id",
+    "candidate_name",
+    "role_applied",
+    "current_interview_date",
+    "requested_interview_date",
     "reason",
     "requested_at",
     "approval_status",
@@ -676,6 +692,12 @@ def next_withdrawal_request_id(requests_df: pd.DataFrame) -> str:
     return f"WDR-{next_num:03d}"
 
 
+def next_reschedule_request_id(requests_df: pd.DataFrame) -> str:
+    """Generate the next sequential reschedule request ID (e.g., RSC-001)."""
+    next_num = _max_trailing_number(requests_df["request_id"], default=0) + 1
+    return f"RSC-{next_num:03d}"
+
+
 def next_email_id(emails_df: pd.DataFrame) -> str:
     """Generate the next sequential email log ID (e.g., MAIL-001)."""
     next_num = _max_trailing_number(emails_df["email_id"], default=0) + 1
@@ -703,6 +725,7 @@ def _migrate_candidate_id_prefixes() -> None:
         (APPLICATIONS_PATH, APPLICATIONS_COLUMNS),
         (CANDIDATE_USERS_PATH, CANDIDATE_USERS_COLUMNS),
         (WITHDRAWAL_REQUESTS_PATH, WITHDRAWAL_REQUESTS_COLUMNS),
+        (RESCHEDULE_REQUESTS_PATH, RESCHEDULE_REQUESTS_COLUMNS),
         (WITHDRAWALS_PATH, ["application_id", "candidate_id", "candidate_name", "role_applied", "reason", "time"]),
         (EMAIL_LOGS_PATH, EMAIL_LOGS_COLUMNS),
         (SLACK_ACTIVITY_PATH, SLACK_ACTIVITY_COLUMNS),
@@ -893,6 +916,7 @@ def ensure_csv_files() -> None:
         (APPLICATIONS_PATH, APPLICATIONS_COLUMNS, SEED_APPLICATIONS),
         (CANDIDATE_USERS_PATH, CANDIDATE_USERS_COLUMNS, []),
         (WITHDRAWAL_REQUESTS_PATH, WITHDRAWAL_REQUESTS_COLUMNS, []),
+        (RESCHEDULE_REQUESTS_PATH, RESCHEDULE_REQUESTS_COLUMNS, []),
         (EMAIL_LOGS_PATH, EMAIL_LOGS_COLUMNS, []),
         (SLACK_ACTIVITY_PATH, SLACK_ACTIVITY_COLUMNS, []),
         (SLACK_SESSIONS_PATH, SLACK_SESSIONS_COLUMNS, []),
@@ -1306,6 +1330,57 @@ def score_cv_against_jd(cv_text: str, jd_text: str, role_title: str = "") -> dic
     }
 
 
+def score_profile_against_jd(
+    skills: str,
+    years: str,
+    notes: str,
+    jd_text: str,
+    role_title: str = "",
+) -> dict:
+    """Compute a deterministic JD fit score using candidate profile skills, years, and notes when no CV is attached."""
+    synthetic_text = (
+        f"Role: {role_title}\n"
+        f"Skills: {skills or ''}\n"
+        f"Years of Experience: {years or '0'}\n"
+        f"Profile Notes: {notes or ''}"
+    )
+    return score_cv_against_jd(synthetic_text, jd_text, role_title)
+
+
+DEFAULT_AUTOMATION_CONFIG: dict[str, bool] = {
+    "auto_pilot_on_load": True,
+    "auto_schedule_shortlisted": True,
+    "auto_close_expired_role_apps": True,
+    "auto_review_without_cv": False,
+    "auto_finalize_due_interviews": False,
+}
+
+
+def load_automation_config() -> dict[str, bool]:
+    """Load persistent Auto-Pilot recruitment settings from automation_config.json."""
+    cfg = dict(DEFAULT_AUTOMATION_CONFIG)
+    if AUTOMATION_CONFIG_PATH.exists() and AUTOMATION_CONFIG_PATH.stat().st_size > 0:
+        try:
+            loaded = json.loads(AUTOMATION_CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                for key in cfg:
+                    if key in loaded:
+                        cfg[key] = bool(loaded[key])
+        except Exception:
+            pass
+    return cfg
+
+
+def save_automation_config(cfg: dict[str, bool]) -> dict[str, bool]:
+    """Save persistent Auto-Pilot recruitment settings to automation_config.json."""
+    merged = dict(DEFAULT_AUTOMATION_CONFIG)
+    for key in merged:
+        if key in cfg:
+            merged[key] = bool(cfg[key])
+    AUTOMATION_CONFIG_PATH.write_text(json.dumps(merged, indent=2), encoding="utf-8")
+    return merged
+
+
 def send_applicant_email(
     application_id: str,
     candidate_id: str,
@@ -1370,6 +1445,27 @@ def send_applicant_email(
             "Please sign in to the Candidate Portal or message #recruitment-desk if you have any questions.\n\n"
             "Best regards,\nRecruitment Desk"
         )
+    elif outcome_status == "reschedule_approved":
+        subject = f"[{role_id}] Interview Reschedule Confirmed for {role_title} ({application_id})"
+        body = (
+            f"Dear {candidate_name},\n\n"
+            f"Your interview reschedule request for {role_title} ({role_id}, Application {application_id}) "
+            "has been confirmed by HR/Admin.\n"
+            f"Confirmed New Interview Slot: {interview_slot}\n"
+            + (f"Note: {status_note}\n\n" if status_note else "\n")
+            + "Please sign in to the Candidate Portal or message #recruitment-desk if you have any questions.\n\n"
+            + "Best regards,\nRecruitment Desk"
+        )
+    elif outcome_status == "reschedule_rejected":
+        subject = f"[{role_id}] Interview Reschedule Declined for {role_title} ({application_id})"
+        body = (
+            f"Dear {candidate_name},\n\n"
+            f"Your interview reschedule request for {role_title} ({role_id}, Application {application_id}) "
+            "was reviewed and declined by HR/Admin.\n"
+            f"Your existing interview slot remains unchanged: {interview_slot or 'Unscheduled'}.\n\n"
+            "Please sign in to the Candidate Portal or message #recruitment-desk to propose another slot if needed.\n\n"
+            "Best regards,\nRecruitment Desk"
+        )
     elif outcome_status == "cv_pending":
         subject = f"[{role_id}] Application Received — Please Upload Your CV for {role_title} ({application_id})"
         body = (
@@ -1380,6 +1476,34 @@ def send_applicant_email(
             "and upload your CV (PDF, DOCX, or TXT) so our system can evaluate your fit against the job description.\n"
             f"{creds_block}\n"
             "Best regards,\nRecruitment Desk"
+        )
+    elif outcome_status == "interview_scheduled":
+        subject = f"[{role_id}] Shortlisted & Interview Scheduled for {role_title} ({application_id})"
+        score_line = (
+            f"Your application achieved a {match_pct:.1f}% match with our job description "
+            "(threshold: > 75%), and has been shortlisted.\n\n"
+            if match_pct > 0
+            else "Your application has been shortlisted for the next stage.\n\n"
+        )
+        body = (
+            f"Dear {candidate_name},\n\n"
+            f"Great news regarding your application ({application_id}) for {role_title} ({role_id})!\n"
+            f"{score_line}"
+            f"Confirmed Interview Slot: {interview_slot}\n"
+            "Need a different slot? Sign in to the Candidate Portal (Track / Modify Application → Reschedule Interview) "
+            "or reply in #recruitment-desk.\n"
+            f"{creds_block}\n"
+            "Best regards,\nRecruitment Desk"
+        )
+    elif outcome_status == "hired":
+        subject = f"[{role_id}] Offer / Hired Confirmation for {role_title} ({application_id})"
+        body = (
+            f"Dear {candidate_name},\n\n"
+            f"Congratulations! Following your evaluation and interview for {role_title} ({role_id}), "
+            f"your application ({application_id}) has been updated to 'hired'.\n\n"
+            "Our HR team will share your formal onboarding documents shortly.\n"
+            f"{creds_block}\n"
+            "Welcome aboard,\nRecruitment Desk"
         )
     elif outcome_status == "shortlisted":
         subject = f"[{role_id}] Shortlisted for {role_title} ({application_id})"
@@ -1936,6 +2060,747 @@ def review_withdrawal_request(request_id: str, approve: bool, admin_username: st
         f"Rejected withdrawal request **{request_id}**; **{aid}** remains `{current_app_status}` "
         f"(candidate notified via {channel_note}).",
     )
+
+
+def submit_reschedule_request(
+    candidate_id: str,
+    requested_slot: str,
+    reason: str = "",
+    application_id: str | None = None,
+) -> dict:
+    """Create a pending interview reschedule request in reschedule_requests.csv awaiting admin confirmation."""
+    target_cid = (candidate_id or "").strip().lower()
+    clean_slot = normalize_slot_string(requested_slot)
+    clean_reason = (reason or "").strip() or "Candidate requested reschedule"
+    today_str = get_eval_today().strftime("%Y-%m-%d")
+    now_str = datetime.now().isoformat(timespec="seconds")
+
+    apps_df = load_csv(APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+    requests_df = load_csv(RESCHEDULE_REQUESTS_PATH, RESCHEDULE_REQUESTS_COLUMNS)
+
+    if application_id:
+        matches = apps_df[apps_df["application_id"].str.strip().str.lower() == application_id.strip().lower()]
+    else:
+        matches = apps_df[apps_df["candidate_id"].str.strip().str.lower() == target_cid]
+
+    if matches.empty:
+        return {"error": f"No application found for {application_id or candidate_id}"}
+
+    eligible = matches[matches["status"].str.strip().str.lower().isin(SLOT_HOLDING_STATUSES)]
+    if eligible.empty:
+        return {
+            "error": (
+                "Only `shortlisted` or `interview_scheduled` applications can request an interview reschedule."
+            )
+        }
+
+    for _, row in eligible.iterrows():
+        aid = row["application_id"].strip()
+        conflict = find_slot_conflict(apps_df, clean_slot, exclude_app_id=aid)
+        if conflict:
+            return {
+                "error": (
+                    f"Time slot **{clean_slot}** is already booked by `{conflict['application_id']}` "
+                    f"({conflict['candidate_name']}). Please choose another date or time."
+                )
+            }
+        for _, req_r in requests_df.iterrows():
+            if (
+                req_r["approval_status"].strip().lower() == "pending"
+                and req_r["application_id"].strip().lower() != aid.lower()
+                and normalize_slot_string(req_r["requested_interview_date"]) == clean_slot
+            ):
+                return {
+                    "error": (
+                        f"Time slot **{clean_slot}** already has a pending reschedule request for "
+                        f"`{req_r['application_id']}`. Please choose another slot."
+                    )
+                }
+
+    pending_app_ids = set(
+        requests_df.loc[
+            requests_df["approval_status"].str.strip().str.lower() == "pending", "application_id"
+        ]
+        .str.strip()
+        .str.lower()
+    )
+
+    created_requests: list[dict] = []
+    already_pending: list[str] = []
+
+    for _, row in eligible.iterrows():
+        aid = row["application_id"].strip()
+        if aid.lower() in pending_app_ids:
+            already_pending.append(aid)
+            continue
+
+        req_id = next_reschedule_request_id(requests_df)
+        new_req = {
+            "request_id": req_id,
+            "application_id": aid,
+            "candidate_id": row["candidate_id"].strip(),
+            "candidate_name": row["candidate_name"].strip(),
+            "role_applied": row["role_applied"].strip(),
+            "current_interview_date": row["interview_date"].strip(),
+            "requested_interview_date": clean_slot,
+            "reason": clean_reason,
+            "requested_at": now_str,
+            "approval_status": "pending",
+            "reviewed_by": "",
+            "reviewed_at": "",
+        }
+        requests_df = pd.concat([requests_df, pd.DataFrame([new_req])], ignore_index=True)
+        created_requests.append(new_req)
+
+        app_idx = apps_df.index[apps_df["application_id"].str.strip() == aid][0]
+        apps_df.at[app_idx, "notes"] = append_note(
+            apps_df.at[app_idx, "notes"],
+            f"[{today_str}] Reschedule to {clean_slot} requested ({req_id}, pending admin confirmation): {clean_reason}",
+        )
+
+    if created_requests:
+        save_csv(requests_df, RESCHEDULE_REQUESTS_PATH, RESCHEDULE_REQUESTS_COLUMNS)
+        save_csv(apps_df, APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+
+    return {
+        "status": "pending_admin_approval",
+        "created_requests": created_requests,
+        "already_pending": already_pending,
+        "message": "Interview reschedule request submitted. An admin user must confirm it before the slot changes.",
+    }
+
+
+def review_reschedule_request(request_id: str, approve: bool, admin_username: str) -> tuple[bool, str]:
+    """Confirm or decline a pending interview reschedule request (admin users only)."""
+    if not admin_username:
+        return False, "Admin authentication is required."
+
+    requests_df = load_csv(RESCHEDULE_REQUESTS_PATH, RESCHEDULE_REQUESTS_COLUMNS)
+    req_mask = requests_df["request_id"].str.strip() == request_id.strip()
+    if not req_mask.any():
+        return False, f"Reschedule request {request_id} not found."
+
+    req_idx = requests_df.index[req_mask][0]
+    if requests_df.at[req_idx, "approval_status"].strip().lower() != "pending":
+        return False, f"Reschedule request {request_id} has already been reviewed."
+
+    aid = requests_df.at[req_idx, "application_id"].strip()
+    requested_slot = requests_df.at[req_idx, "requested_interview_date"].strip()
+    reason = requests_df.at[req_idx, "reason"].strip()
+    now_str = datetime.now().isoformat(timespec="seconds")
+    today_str = get_eval_today().strftime("%Y-%m-%d")
+
+    apps_df = load_csv(APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+    app_mask = apps_df["application_id"].str.strip() == aid
+    if not app_mask.any():
+        return False, f"Application {aid} not found."
+
+    app_idx = apps_df.index[app_mask][0]
+    cid = apps_df.at[app_idx, "candidate_id"].strip()
+    cand_name = apps_df.at[app_idx, "candidate_name"].strip()
+    role_applied = apps_df.at[app_idx, "role_applied"].strip()
+    old_status = apps_df.at[app_idx, "status"].strip()
+    old_slot = apps_df.at[app_idx, "interview_date"].strip()
+    to_email = apps_df.at[app_idx, "email"].strip()
+    if not to_email:
+        cands_df = load_csv(CANDIDATES_PATH, CANDIDATES_COLUMNS)
+        chit = cands_df[cands_df["candidate_id"].str.strip().str.lower() == cid.lower()]
+        if not chit.empty:
+            to_email = chit.iloc[0]["email"].strip()
+
+    vac_df = load_csv(VACANCIES_PATH, VACANCIES_COLUMNS)
+    vhit = vac_df[vac_df["role"].str.strip().str.lower() == role_applied.lower()]
+    role_id = vhit.iloc[0]["role_id"].strip() if not vhit.empty and "role_id" in vhit.columns else "JOB-000"
+    cand_payload = {"candidate_id": cid, "name": cand_name, "email": to_email}
+
+    if approve:
+        conflict = find_slot_conflict(apps_df, requested_slot, exclude_app_id=aid)
+        if conflict:
+            return (
+                False,
+                f"Cannot confirm `{request_id}`: slot **{requested_slot}** is now booked by "
+                f"`{conflict['application_id']}` ({conflict['candidate_name']}).",
+            )
+        new_status = "interview_scheduled" if old_status.lower() == "shortlisted" else old_status
+        apps_df.at[app_idx, "status"] = new_status
+        apps_df.at[app_idx, "interview_date"] = requested_slot
+        apps_df.at[app_idx, "notes"] = append_note(
+            apps_df.at[app_idx, "notes"],
+            f"[{today_str}] Reschedule {request_id} confirmed by {admin_username}: {old_slot or 'unscheduled'} -> {requested_slot}",
+        )
+        save_csv(apps_df, APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+
+        log_candidate_status_change(
+            candidate_id=cid,
+            candidate_name=cand_name,
+            application_id=aid,
+            role_applied=role_applied,
+            old_status=old_status,
+            new_status=new_status,
+            admin_username=admin_username,
+            interview_date=requested_slot,
+            source="reschedule_approval",
+            details=f"Confirmed {request_id} ({old_slot or 'none'} -> {requested_slot}): {reason}",
+        )
+
+        requests_df.at[req_idx, "approval_status"] = "approved"
+        requests_df.at[req_idx, "reviewed_by"] = admin_username
+        requests_df.at[req_idx, "reviewed_at"] = now_str
+        save_csv(requests_df, RESCHEDULE_REQUESTS_PATH, RESCHEDULE_REQUESTS_COLUMNS)
+
+        _notify_hr_slack_if_configured(
+            f":white_check_mark: Interview reschedule *{request_id}* for `{aid}` confirmed by `{admin_username}` -> `{requested_slot}`.",
+            candidate_id=cid,
+        )
+        if to_email:
+            send_applicant_email(
+                application_id=aid,
+                candidate_id=cid,
+                candidate_name=cand_name,
+                to_email=to_email,
+                role_id=role_id,
+                role_title=role_applied,
+                match_pct=0.0,
+                outcome_status="reschedule_approved",
+                interview_slot=requested_slot,
+                status_note=reason,
+            )
+        sent_to_slack = notify_candidate_task_completion(
+            cand_payload,
+            f"Interview Reschedule Confirmed: Request **{request_id}** for **{aid}** ({role_applied}) "
+            f"was confirmed by admin (`{admin_username}`). Your new interview slot is **{requested_slot}**.",
+            tool_names=["review_reschedule_request"],
+            source="admin_review",
+            prefix_task_completed=False,
+        )
+        channel_note = "email, Slack `#recruitment-desk`, and Portal" if sent_to_slack else "email and Portal"
+        return (
+            True,
+            f"Confirmed reschedule **{request_id}** for **{aid}** -> **{requested_slot}** (candidate notified via {channel_note}).",
+        )
+
+    apps_df.at[app_idx, "notes"] = append_note(
+        apps_df.at[app_idx, "notes"],
+        f"[{today_str}] Reschedule request {request_id} ({requested_slot}) declined by {admin_username}; slot remains {old_slot}.",
+    )
+    save_csv(apps_df, APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+
+    requests_df.at[req_idx, "approval_status"] = "rejected"
+    requests_df.at[req_idx, "reviewed_by"] = admin_username
+    requests_df.at[req_idx, "reviewed_at"] = now_str
+    save_csv(requests_df, RESCHEDULE_REQUESTS_PATH, RESCHEDULE_REQUESTS_COLUMNS)
+
+    _notify_hr_slack_if_configured(
+        f":x: Interview reschedule *{request_id}* for `{aid}` ({requested_slot}) declined by `{admin_username}`.",
+        candidate_id=cid,
+    )
+    log_candidate_status_change(
+        candidate_id=cid,
+        candidate_name=cand_name,
+        application_id=aid,
+        role_applied=role_applied,
+        old_status=old_status,
+        new_status=old_status,
+        admin_username=admin_username,
+        interview_date=old_slot,
+        source="reschedule_rejection",
+        details=f"Declined reschedule {request_id} ({requested_slot}); slot remained {old_slot}",
+    )
+    if to_email:
+        send_applicant_email(
+            application_id=aid,
+            candidate_id=cid,
+            candidate_name=cand_name,
+            to_email=to_email,
+            role_id=role_id,
+            role_title=role_applied,
+            match_pct=0.0,
+            outcome_status="reschedule_rejected",
+            interview_slot=old_slot,
+        )
+    sent_to_slack = notify_candidate_task_completion(
+        cand_payload,
+        f"Interview Reschedule Declined: Request **{request_id}** (`{requested_slot}`) for **{aid}** ({role_applied}) "
+        f"was declined by admin (`{admin_username}`). Your existing slot remains **{old_slot or 'Unscheduled'}**.",
+        tool_names=["review_reschedule_request"],
+        source="admin_review",
+        prefix_task_completed=False,
+    )
+    channel_note = "email, Slack `#recruitment-desk`, and Portal" if sent_to_slack else "email and Portal"
+    return (
+        True,
+        f"Declined reschedule request **{request_id}**; **{aid}** remains at `{old_slot or 'Unscheduled'}` "
+        f"(candidate notified via {channel_note}).",
+    )
+
+
+def _sync_candidate_skills_from_match(candidate_id: str, matched_terms: list[str]) -> None:
+    """Populate candidate skills from CV matches if empty, or append new matched terms."""
+    clean_terms = [t.strip() for t in (matched_terms or []) if t and t.strip()]
+    if not candidate_id or not clean_terms:
+        return
+    cands_df = load_csv(CANDIDATES_PATH, CANDIDATES_COLUMNS)
+    cmask = cands_df["candidate_id"].str.strip().str.lower() == candidate_id.strip().lower()
+    if not cmask.any():
+        return
+    idx = cands_df.index[cmask][0]
+    existing = [s.strip() for s in str(cands_df.at[idx, "skills"]).split(",") if s.strip()]
+    existing_low = {s.lower() for s in existing}
+    changed = False
+    for term in clean_terms:
+        if term.lower() not in existing_low:
+            existing.append(term)
+            existing_low.add(term.lower())
+            changed = True
+    if changed:
+        cands_df.at[idx, "skills"] = ", ".join(existing)
+        save_csv(cands_df, CANDIDATES_PATH, CANDIDATES_COLUMNS)
+
+
+def _resolve_role_context(role_applied: str, eval_vacancies_df: pd.DataFrame) -> tuple[str, str, bool]:
+    """Return (role_id, jd_text, is_open) for a role name."""
+    clean_role = (role_applied or "").strip()
+    matches = eval_vacancies_df[
+        eval_vacancies_df["role_clean"].str.strip().str.lower() == clean_role.lower()
+    ]
+    if matches.empty:
+        return "JOB-000", _default_jd_for_role(clean_role), False
+    row = matches.iloc[0]
+    return (
+        row["role_id_clean"],
+        row["description_clean"] or _default_jd_for_role(clean_role),
+        row["computed_status"] == "open",
+    )
+
+
+def _load_stored_cv_text(cv_filename: str) -> tuple[bool, str]:
+    """Read and validate a stored CV file in UPLOADED_CVS_DIR."""
+    clean_cv = (cv_filename or "").strip()
+    if not clean_cv:
+        return False, ""
+    cv_path = UPLOADED_CVS_DIR / clean_cv
+    if not cv_path.exists() or not cv_path.is_file():
+        return False, ""
+    scan = scan_uploaded_cv_file(cv_path.name, cv_path.read_bytes())
+    if not scan.get("ok"):
+        return False, ""
+    return True, scan.get("extracted_text", "")
+
+
+def _log_stage_chain(
+    candidate_id: str,
+    candidate_name: str,
+    application_id: str,
+    role_applied: str,
+    transitions: list[tuple[str, str]],
+    actor: str,
+    interview_date: str,
+    source: str,
+    details: str,
+) -> None:
+    """Record ordered automated transitions in candidate_status_logs.csv."""
+    for old_st, new_st in transitions:
+        if old_st == new_st:
+            continue
+        log_candidate_status_change(
+            candidate_id=candidate_id,
+            candidate_name=candidate_name,
+            application_id=application_id,
+            role_applied=role_applied,
+            old_status=old_st,
+            new_status=new_st,
+            admin_username=actor,
+            interview_date=interview_date if new_st in SLOT_HOLDING_STATUSES else "",
+            source=source,
+            details=details,
+        )
+
+
+def run_automated_recruitment_pipeline(
+    eval_today: pd.Timestamp | None = None,
+    actor: str = "auto_pipeline",
+    include_without_cv: bool = False,
+    finalize_due_interviews: bool = False,
+    auto_schedule_shortlisted: bool = True,
+    auto_close_expired_roles: bool = True,
+) -> list[dict]:
+    """End-to-end Auto-Pilot engine advancing submitted -> under_review -> shortlisted/rejected -> interview_scheduled -> hired/rejected."""
+    eval_date = eval_today if eval_today is not None else get_eval_today()
+    today_str = eval_date.strftime("%Y-%m-%d")
+
+    vac_df = load_csv(VACANCIES_PATH, VACANCIES_COLUMNS)
+    eval_vac = evaluate_vacancies(vac_df, eval_date)
+    apps_df = load_csv(APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+    cands_df = load_csv(CANDIDATES_PATH, CANDIDATES_COLUMNS)
+
+    if apps_df.empty:
+        return []
+
+    cand_lookup: dict[str, dict] = {}
+    for _, crow in cands_df.iterrows():
+        cid_k = crow["candidate_id"].strip().lower()
+        if cid_k:
+            cand_lookup[cid_k] = {
+                "candidate_id": crow["candidate_id"].strip(),
+                "name": crow["name"].strip(),
+                "email": crow["email"].strip(),
+                "skills": crow["skills"].strip(),
+                "years": crow["years"].strip(),
+            }
+
+    events: list[dict] = []
+    dirty_apps = False
+
+    for idx in apps_df.index:
+        aid = apps_df.at[idx, "application_id"].strip()
+        cid = apps_df.at[idx, "candidate_id"].strip()
+        cname = apps_df.at[idx, "candidate_name"].strip()
+        to_email = apps_df.at[idx, "email"].strip()
+        role_applied = apps_df.at[idx, "role_applied"].strip()
+        curr_status = apps_df.at[idx, "status"].strip().lower()
+        curr_slot = apps_df.at[idx, "interview_date"].strip()
+        cv_file = apps_df.at[idx, "cv_filename"].strip()
+        curr_pct_str = apps_df.at[idx, "cv_match_pct"].strip()
+        existing_notes = apps_df.at[idx, "notes"]
+
+        cand_rec = cand_lookup.get(cid.lower(), {})
+        if not to_email:
+            to_email = cand_rec.get("email", "")
+        role_id, jd_text, role_is_open = _resolve_role_context(role_applied, eval_vac)
+        cand_payload = {"candidate_id": cid, "name": cname, "email": to_email}
+
+        if curr_status in TERMINAL_STATUSES:
+            continue
+
+        # 1) Auto-close active pre-interview apps when vacancy closed/expired
+        if auto_close_expired_roles and curr_status in {"submitted", "under_review"} and not role_is_open:
+            transitions = []
+            if curr_status == "submitted":
+                transitions.append(("submitted", "under_review"))
+                transitions.append(("under_review", "rejected"))
+            else:
+                transitions.append((curr_status, "rejected"))
+            note_msg = f"[{today_str}] Auto-Pilot: Vacancy '{role_applied}' is closed/expired -> rejected"
+            apps_df.at[idx, "status"] = "rejected"
+            apps_df.at[idx, "interview_date"] = ""
+            apps_df.at[idx, "notes"] = append_note(existing_notes, note_msg)
+            dirty_apps = True
+
+            _log_stage_chain(
+                cid, cname, aid, role_applied, transitions, actor, "", "auto_closed_role", note_msg
+            )
+            if to_email:
+                send_applicant_email(
+                    application_id=aid,
+                    candidate_id=cid,
+                    candidate_name=cname,
+                    to_email=to_email,
+                    role_id=role_id,
+                    role_title=role_applied,
+                    match_pct=0.0,
+                    outcome_status="rejected",
+                    missing_terms=["Role vacancy closed/filled"],
+                )
+            notify_candidate_task_completion(
+                cand_payload,
+                f"Auto-Pilot Update: Application **{aid}** ({role_applied}) was closed (`rejected`) because the vacancy closed.",
+                tool_names=["run_automated_recruitment_pipeline"],
+                source="admin_review",
+                prefix_task_completed=False,
+            )
+            events.append(
+                {
+                    "application_id": aid,
+                    "candidate_id": cid,
+                    "role": role_applied,
+                    "from_status": curr_status,
+                    "to_status": "rejected",
+                    "score": curr_pct_str or "—",
+                    "interview_date": "",
+                    "reason": "Vacancy closed/expired",
+                }
+            )
+            continue
+
+        # 2) Auto-review submitted / under_review applications (with CV or profile fallback)
+        if curr_status in {"submitted", "under_review"}:
+            has_cv, cv_text = _load_stored_cv_text(cv_file)
+            should_score_profile = (not has_cv) and include_without_cv
+            if has_cv or should_score_profile:
+                if has_cv:
+                    score_res = score_cv_against_jd(cv_text, jd_text, role_applied)
+                    eval_label = f"CV `{cv_file}`"
+                    _sync_candidate_skills_from_match(cid, score_res.get("matched_terms", []))
+                else:
+                    score_res = score_profile_against_jd(
+                        cand_rec.get("skills", ""),
+                        cand_rec.get("years", "0"),
+                        existing_notes,
+                        jd_text,
+                        role_applied,
+                    )
+                    eval_label = "Profile skills & experience"
+
+                match_pct = float(score_res["match_pct"])
+                match_pct_str = f"{match_pct:.1f}"
+                transitions = []
+                if curr_status == "submitted":
+                    transitions.append(("submitted", "under_review"))
+
+                if match_pct > CV_SHORTLIST_THRESHOLD:
+                    transitions.append(("under_review", "shortlisted"))
+                    if auto_schedule_shortlisted:
+                        assigned_slot = curr_slot or find_next_available_slot(
+                            apps_df, eval_date.date() + timedelta(days=1), exclude_app_id=aid
+                        )
+                        if curr_slot and find_slot_conflict(apps_df, curr_slot, exclude_app_id=aid):
+                            assigned_slot = find_next_available_slot(
+                                apps_df, eval_date.date() + timedelta(days=1), exclude_app_id=aid
+                            )
+                        final_status = "interview_scheduled"
+                        transitions.append(("shortlisted", "interview_scheduled"))
+                        email_outcome = "interview_scheduled"
+                        note_msg = (
+                            f"[{today_str}] Auto-Pilot reviewed {eval_label} ({match_pct_str}% > {CV_SHORTLIST_THRESHOLD:.0f}%) "
+                            f"-> shortlisted -> interview_scheduled ({assigned_slot})"
+                        )
+                        portal_msg = (
+                            f"Auto-Pilot Update: Application **{aid}** ({role_applied}) scored **{match_pct_str}%** — "
+                            f"automatically **shortlisted** and interview scheduled for **{assigned_slot}**."
+                        )
+                    else:
+                        assigned_slot = curr_slot or find_next_available_slot(
+                            apps_df, eval_date.date() + timedelta(days=1), exclude_app_id=aid
+                        )
+                        final_status = "shortlisted"
+                        email_outcome = "shortlisted"
+                        note_msg = (
+                            f"[{today_str}] Auto-Pilot reviewed {eval_label} ({match_pct_str}% > {CV_SHORTLIST_THRESHOLD:.0f}%) "
+                            f"-> shortlisted (slot: {assigned_slot})"
+                        )
+                        portal_msg = (
+                            f"Auto-Pilot Update: Application **{aid}** ({role_applied}) scored **{match_pct_str}%** — "
+                            f"automatically **shortlisted** (slot: **{assigned_slot}**)."
+                        )
+                else:
+                    final_status = "rejected"
+                    assigned_slot = ""
+                    transitions.append(("under_review", "rejected"))
+                    email_outcome = "rejected"
+                    note_msg = (
+                        f"[{today_str}] Auto-Pilot reviewed {eval_label} ({match_pct_str}% <= {CV_SHORTLIST_THRESHOLD:.0f}%) "
+                        "-> rejected"
+                    )
+                    portal_msg = (
+                        f"Auto-Pilot Update: Application **{aid}** ({role_applied}) scored **{match_pct_str}%** "
+                        f"(<= {CV_SHORTLIST_THRESHOLD:.0f}%) and was marked **rejected**."
+                    )
+
+                apps_df.at[idx, "status"] = final_status
+                apps_df.at[idx, "interview_date"] = assigned_slot
+                apps_df.at[idx, "cv_match_pct"] = match_pct_str
+                apps_df.at[idx, "match_details"] = score_res["details"]
+                apps_df.at[idx, "notes"] = append_note(existing_notes, note_msg)
+                dirty_apps = True
+
+                _log_stage_chain(
+                    cid, cname, aid, role_applied, transitions, actor, assigned_slot, "auto_review", note_msg
+                )
+                if to_email:
+                    send_applicant_email(
+                        application_id=aid,
+                        candidate_id=cid,
+                        candidate_name=cname,
+                        to_email=to_email,
+                        role_id=role_id,
+                        role_title=role_applied,
+                        match_pct=match_pct,
+                        outcome_status=email_outcome,
+                        interview_slot=assigned_slot,
+                        missing_terms=score_res.get("missing_terms", []),
+                    )
+                notify_candidate_task_completion(
+                    cand_payload,
+                    portal_msg,
+                    tool_names=["run_automated_recruitment_pipeline"],
+                    source="admin_review",
+                    prefix_task_completed=False,
+                )
+                events.append(
+                    {
+                        "application_id": aid,
+                        "candidate_id": cid,
+                        "role": role_applied,
+                        "from_status": curr_status,
+                        "to_status": final_status,
+                        "score": f"{match_pct_str}%",
+                        "interview_date": assigned_slot,
+                        "reason": f"Scored via {eval_label}",
+                    }
+                )
+                continue
+
+        # 3) Auto-schedule shortlisted applications into interview_scheduled
+        if auto_schedule_shortlisted and curr_status == "shortlisted":
+            assigned_slot = curr_slot
+            if not assigned_slot or find_slot_conflict(apps_df, assigned_slot, exclude_app_id=aid):
+                assigned_slot = find_next_available_slot(
+                    apps_df, eval_date.date() + timedelta(days=1), exclude_app_id=aid
+                )
+            note_msg = f"[{today_str}] Auto-Pilot automatically scheduled shortlisted application -> {assigned_slot}"
+            apps_df.at[idx, "status"] = "interview_scheduled"
+            apps_df.at[idx, "interview_date"] = assigned_slot
+            apps_df.at[idx, "notes"] = append_note(existing_notes, note_msg)
+            dirty_apps = True
+
+            _log_stage_chain(
+                cid,
+                cname,
+                aid,
+                role_applied,
+                [("shortlisted", "interview_scheduled")],
+                actor,
+                assigned_slot,
+                "auto_schedule",
+                note_msg,
+            )
+            try:
+                pct_val = float(curr_pct_str) if curr_pct_str else 0.0
+            except ValueError:
+                pct_val = 0.0
+            if to_email:
+                send_applicant_email(
+                    application_id=aid,
+                    candidate_id=cid,
+                    candidate_name=cname,
+                    to_email=to_email,
+                    role_id=role_id,
+                    role_title=role_applied,
+                    match_pct=pct_val,
+                    outcome_status="interview_scheduled",
+                    interview_slot=assigned_slot,
+                )
+            notify_candidate_task_completion(
+                cand_payload,
+                f"Auto-Pilot Update: Shortlisted application **{aid}** ({role_applied}) now has confirmed interview slot **{assigned_slot}**.",
+                tool_names=["run_automated_recruitment_pipeline"],
+                source="admin_review",
+                prefix_task_completed=False,
+            )
+            events.append(
+                {
+                    "application_id": aid,
+                    "candidate_id": cid,
+                    "role": role_applied,
+                    "from_status": "shortlisted",
+                    "to_status": "interview_scheduled",
+                    "score": f"{curr_pct_str}%" if curr_pct_str else "—",
+                    "interview_date": assigned_slot,
+                    "reason": "Auto-scheduled interview slot",
+                }
+            )
+            continue
+
+        # 4) Auto-finalize past/due interviews -> hired / rejected
+        if finalize_due_interviews and curr_status == "interview_scheduled" and curr_slot:
+            slot_date, _ = parse_interview_slot(curr_slot, eval_date)
+            if slot_date <= eval_date.date():
+                missing_list: list[str] = []
+                if curr_pct_str:
+                    try:
+                        final_score = float(curr_pct_str)
+                    except ValueError:
+                        final_score = 0.0
+                else:
+                    has_cv, cv_text = _load_stored_cv_text(cv_file)
+                    if has_cv:
+                        sres = score_cv_against_jd(cv_text, jd_text, role_applied)
+                    else:
+                        sres = score_profile_against_jd(
+                            cand_rec.get("skills", ""),
+                            cand_rec.get("years", "0"),
+                            existing_notes,
+                            jd_text,
+                            role_applied,
+                        )
+                    final_score = float(sres["match_pct"])
+                    missing_list = sres.get("missing_terms", [])
+                    apps_df.at[idx, "cv_match_pct"] = f"{final_score:.1f}"
+                    apps_df.at[idx, "match_details"] = sres["details"]
+
+                if role_is_open and final_score > CV_SHORTLIST_THRESHOLD:
+                    new_st = "hired"
+                    outcome = "hired"
+                    note_msg = (
+                        f"[{today_str}] Auto-Pilot finalized completed interview ({curr_slot}) "
+                        f"with fit {final_score:.1f}% (> {CV_SHORTLIST_THRESHOLD:.0f}%) -> hired"
+                    )
+                    portal_msg = (
+                        f"Congratulations! Following your completed interview ({curr_slot}), "
+                        f"application **{aid}** ({role_applied}) is automatically updated to **hired**."
+                    )
+                else:
+                    new_st = "rejected"
+                    outcome = "rejected"
+                    reason_tag = "vacancy closed" if not role_is_open else f"fit {final_score:.1f}% <= {CV_SHORTLIST_THRESHOLD:.0f}%"
+                    note_msg = f"[{today_str}] Auto-Pilot finalized completed interview ({curr_slot}) ({reason_tag}) -> rejected"
+                    portal_msg = (
+                        f"Auto-Pilot Update: Application **{aid}** ({role_applied}) was finalized as **rejected** "
+                        f"after interview evaluation ({reason_tag})."
+                    )
+
+                apps_df.at[idx, "status"] = new_st
+                apps_df.at[idx, "notes"] = append_note(existing_notes, note_msg)
+                dirty_apps = True
+
+                _log_stage_chain(
+                    cid,
+                    cname,
+                    aid,
+                    role_applied,
+                    [("interview_scheduled", new_st)],
+                    actor,
+                    curr_slot,
+                    "auto_interview_decision",
+                    note_msg,
+                )
+                if to_email:
+                    send_applicant_email(
+                        application_id=aid,
+                        candidate_id=cid,
+                        candidate_name=cname,
+                        to_email=to_email,
+                        role_id=role_id,
+                        role_title=role_applied,
+                        match_pct=final_score,
+                        outcome_status=outcome,
+                        interview_slot=curr_slot,
+                        missing_terms=missing_list,
+                    )
+                notify_candidate_task_completion(
+                    cand_payload,
+                    portal_msg,
+                    tool_names=["run_automated_recruitment_pipeline"],
+                    source="admin_review",
+                    prefix_task_completed=False,
+                )
+                events.append(
+                    {
+                        "application_id": aid,
+                        "candidate_id": cid,
+                        "role": role_applied,
+                        "from_status": "interview_scheduled",
+                        "to_status": new_st,
+                        "score": f"{final_score:.1f}%",
+                        "interview_date": curr_slot,
+                        "reason": "Due interview finalized",
+                    }
+                )
+
+    if dirty_apps:
+        save_csv(apps_df, APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+
+    return events
 
 
 # ---------------------------------------------------------------------------
@@ -2653,6 +3518,7 @@ def _render_apply_tab(
 
     fresh_candidates = load_csv(CANDIDATES_PATH, CANDIDATES_COLUMNS)
     fresh_applications = load_csv(APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+    auto_cfg = load_automation_config()
 
     if logged_in_candidate:
         final_cand_id = logged_in_candidate["candidate_id"]
@@ -2662,6 +3528,9 @@ def _render_apply_tab(
         created_password = chosen_password
 
     final_app_id = next_application_id(fresh_applications)
+    candidate_skills_val = skills_input.strip()
+    auto_transitions: list[tuple[str, str]] = []
+    auto_log_source = "auto_apply"
 
     if uploaded_cv is not None:
         cv_bytes = uploaded_cv.getvalue()
@@ -2676,29 +3545,82 @@ def _render_apply_tab(
         match_pct_str = f"{match_pct:.1f}"
         match_details_str = match_result["details"]
         missing_terms = match_result["missing_terms"]
+        if not candidate_skills_val and match_result.get("matched_terms"):
+            candidate_skills_val = ", ".join(match_result["matched_terms"])
 
         UPLOADED_CVS_DIR.mkdir(parents=True, exist_ok=True)
         safe_cv_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", uploaded_cv.name)
         stored_cv_name = f"{final_cand_id}_{safe_cv_name}"
         (UPLOADED_CVS_DIR / stored_cv_name).write_bytes(cv_bytes)
 
+        auto_transitions.append(("submitted", "under_review"))
         if match_pct > CV_SHORTLIST_THRESHOLD:
-            final_status = "shortlisted"
-            email_outcome = "shortlisted"
             assigned_slot = find_next_available_slot(
                 fresh_applications, eval_today.date() + timedelta(days=1)
             )
+            if auto_cfg.get("auto_schedule_shortlisted", True):
+                final_status = "interview_scheduled"
+                email_outcome = "interview_scheduled"
+                auto_transitions.extend(
+                    [("under_review", "shortlisted"), ("shortlisted", "interview_scheduled")]
+                )
+                pipeline_note = (
+                    f"[{today_str}] Auto-Pipeline: submitted -> under_review -> CV match {match_pct:.1f}% "
+                    f"(> {CV_SHORTLIST_THRESHOLD:.0f}%) -> shortlisted -> interview_scheduled ({assigned_slot})"
+                )
+            else:
+                final_status = "shortlisted"
+                email_outcome = "shortlisted"
+                auto_transitions.append(("under_review", "shortlisted"))
+                pipeline_note = (
+                    f"[{today_str}] Auto-Pipeline: submitted -> under_review -> CV match {match_pct:.1f}% "
+                    f"(> {CV_SHORTLIST_THRESHOLD:.0f}%) -> shortlisted (interview slot: {assigned_slot})"
+                )
+        else:
+            final_status = "rejected"
+            email_outcome = "rejected"
+            assigned_slot = ""
+            auto_transitions.append(("under_review", "rejected"))
             pipeline_note = (
-                f"[{today_str}] submitted -> under_review -> CV match {match_pct:.1f}% (> {CV_SHORTLIST_THRESHOLD:.0f}%) "
-                f"-> shortlisted (interview slot: {assigned_slot})"
+                f"[{today_str}] Auto-Pipeline: submitted -> under_review -> CV match {match_pct:.1f}% "
+                f"(<= {CV_SHORTLIST_THRESHOLD:.0f}%) -> rejected"
+            )
+    elif auto_cfg.get("auto_review_without_cv", False):
+        stored_cv_name = ""
+        auto_log_source = "auto_apply_profile"
+        match_result = score_profile_against_jd(
+            candidate_skills_val,
+            str(int(years_input)),
+            notes_input.strip(),
+            jd_text,
+            role_selected,
+        )
+        match_pct = match_result["match_pct"]
+        match_pct_str = f"{match_pct:.1f}"
+        match_details_str = f"Profile skills check: {match_result['details']}"
+        missing_terms = match_result["missing_terms"]
+        auto_transitions.append(("submitted", "under_review"))
+        if match_pct > CV_SHORTLIST_THRESHOLD:
+            assigned_slot = find_next_available_slot(
+                fresh_applications, eval_today.date() + timedelta(days=1)
+            )
+            final_status = "interview_scheduled" if auto_cfg.get("auto_schedule_shortlisted", True) else "shortlisted"
+            email_outcome = final_status
+            auto_transitions.append(("under_review", "shortlisted"))
+            if final_status == "interview_scheduled":
+                auto_transitions.append(("shortlisted", "interview_scheduled"))
+            pipeline_note = (
+                f"[{today_str}] Auto-Pipeline (profile match {match_pct:.1f}%): "
+                f"submitted -> under_review -> {final_status} ({assigned_slot})"
             )
         else:
             final_status = "rejected"
             email_outcome = "rejected"
             assigned_slot = ""
+            auto_transitions.append(("under_review", "rejected"))
             pipeline_note = (
-                f"[{today_str}] submitted -> under_review -> CV match {match_pct:.1f}% (<= {CV_SHORTLIST_THRESHOLD:.0f}%) "
-                "-> rejected"
+                f"[{today_str}] Auto-Pipeline (profile match {match_pct:.1f}% <= {CV_SHORTLIST_THRESHOLD:.0f}%): "
+                "submitted -> under_review -> rejected"
             )
     else:
         stored_cv_name = ""
@@ -2720,7 +3642,7 @@ def _render_apply_tab(
                     "candidate_id": final_cand_id,
                     "name": clean_name,
                     "email": clean_email,
-                    "skills": skills_input.strip(),
+                    "skills": candidate_skills_val,
                     "years": str(int(years_input)),
                 }
             ]
@@ -2746,6 +3668,8 @@ def _render_apply_tab(
             "email": clean_email,
             "password": created_password,
         }
+    elif uploaded_cv is not None and match_result.get("matched_terms"):
+        _sync_candidate_skills_from_match(final_cand_id, match_result.get("matched_terms", []))
 
     new_app_row = pd.DataFrame(
         [
@@ -2767,6 +3691,19 @@ def _render_apply_tab(
     )
     fresh_applications = pd.concat([fresh_applications, new_app_row], ignore_index=True)
     save_csv(fresh_applications, APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+
+    if auto_transitions:
+        _log_stage_chain(
+            final_cand_id,
+            clean_name,
+            final_app_id,
+            role_selected,
+            auto_transitions,
+            "auto_pipeline",
+            assigned_slot,
+            auto_log_source,
+            pipeline_note,
+        )
 
     email_record = send_applicant_email(
         application_id=final_app_id,
@@ -2792,6 +3729,13 @@ def _render_apply_tab(
             f"Application **{final_app_id}** (`{final_cand_id}`) submitted for **{role_selected}**! "
             f"No CV was attached — an email has been sent to `{clean_email}` requesting you to upload your CV.",
         )
+    elif final_status == "interview_scheduled":
+        st.session_state["candidate_flash"] = (
+            "success",
+            f"Application **{final_app_id}** (`{final_cand_id}`) automatically reviewed, **shortlisted**, "
+            f"and scheduled for **{role_selected}** (match: **{match_pct:.1f}%**, interview slot: **{assigned_slot}**). "
+            f"Confirmation emailed to `{clean_email}`.",
+        )
     elif final_status == "shortlisted":
         st.session_state["candidate_flash"] = (
             "success",
@@ -2803,7 +3747,7 @@ def _render_apply_tab(
         st.session_state["candidate_flash"] = (
             "warning",
             f"Application **{final_app_id}** (`{final_cand_id}`) scored **{match_pct:.1f}%** against the "
-            f"**{role_selected}** job description (threshold > {CV_SHORTLIST_THRESHOLD:.0f}%) and was marked **rejected**. "
+            f"**{role_selected}** job description (threshold > {CV_SHORTLIST_THRESHOLD:.0f}%) and was automatically marked **rejected**. "
             f"Feedback emailed to `{clean_email}`.",
         )
     st.rerun()
@@ -2876,6 +3820,8 @@ def _render_track_modify_tab(
 
     if action == "Request Withdrawal":
         st.info("Withdrawals require approval from an admin user before taking effect.")
+    elif action == "Reschedule Interview":
+        st.info("Interview reschedule requests require confirmation from an admin user before your slot updates.")
 
     with st.form("candidate_modify_form"):
         if action == "Upload CV":
@@ -3043,8 +3989,8 @@ def _render_track_modify_tab(
                 "application_id": selected_app_id,
                 "action": action,
                 "question": (
-                    f"Please confirm: reschedule your interview for **{selected_app_id}** "
-                    f"({current_role}) to **{slot_str}**?"
+                    f"Please confirm: submit a reschedule request for **{selected_app_id}** "
+                    f"({current_role}) to **{slot_str}** (pending admin confirmation)?"
                 ),
                 "payload": {
                     "slot_str": slot_str,
@@ -3119,41 +4065,56 @@ def _render_track_modify_tab(
 
                 fresh_vacancies = evaluate_vacancies(load_csv(VACANCIES_PATH, VACANCIES_COLUMNS), eval_today)
                 role_applied = fresh_apps.at[row_idx, "role_applied"].strip()
-                role_matches = fresh_vacancies[
-                    fresh_vacancies["role_clean"].str.lower() == role_applied.lower()
-                ]
-                role_id = role_matches.iloc[0]["role_id_clean"] if not role_matches.empty else "JOB-000"
-                jd_text = (
-                    role_matches.iloc[0]["description_clean"]
-                    if not role_matches.empty
-                    else _default_jd_for_role(role_applied)
-                )
+                role_id, jd_text, _ = _resolve_role_context(role_applied, fresh_vacancies)
+                auto_cfg = load_automation_config()
 
                 match_result = score_cv_against_jd(cv_text, jd_text, role_applied)
                 match_pct = match_result["match_pct"]
+                _sync_candidate_skills_from_match(my_cid, match_result.get("matched_terms", []))
+
                 UPLOADED_CVS_DIR.mkdir(parents=True, exist_ok=True)
                 safe_cv_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", cv_name)
                 stored_cv_name = f"{my_cid}_{safe_cv_name}"
                 (UPLOADED_CVS_DIR / stored_cv_name).write_bytes(cv_bytes)
 
+                auto_transitions: list[tuple[str, str]] = []
+                if fresh_status == "submitted":
+                    auto_transitions.append(("submitted", "under_review"))
+
                 if match_pct > CV_SHORTLIST_THRESHOLD:
-                    new_status = "shortlisted"
                     slot_val = fresh_apps.at[row_idx, "interview_date"].strip() or find_next_available_slot(
                         fresh_apps, eval_today.date() + timedelta(days=1), exclude_app_id=selected_app_id
                     )
-                    note_msg = (
-                        f"[{today_str}] CV uploaded ({stored_cv_name}) -> under_review -> CV match {match_pct:.1f}% "
-                        f"(> {CV_SHORTLIST_THRESHOLD:.0f}%) -> shortlisted (slot: {slot_val})"
-                    )
-                    flash_msg = (
-                        f"Task Completed: CV uploaded for **{selected_app_id}** (**{match_pct:.1f}%** match) — "
-                        f"**shortlisted** with interview slot **{slot_val}**!"
-                    )
+                    if auto_cfg.get("auto_schedule_shortlisted", True):
+                        new_status = "interview_scheduled"
+                        auto_transitions.extend(
+                            [("under_review", "shortlisted"), ("shortlisted", "interview_scheduled")]
+                        )
+                        note_msg = (
+                            f"[{today_str}] Auto-Pipeline: CV uploaded ({stored_cv_name}) -> under_review -> CV match {match_pct:.1f}% "
+                            f"(> {CV_SHORTLIST_THRESHOLD:.0f}%) -> shortlisted -> interview_scheduled ({slot_val})"
+                        )
+                        flash_msg = (
+                            f"Task Completed: CV uploaded for **{selected_app_id}** (**{match_pct:.1f}%** match) — "
+                            f"automatically **shortlisted** & interview scheduled for **{slot_val}**!"
+                        )
+                    else:
+                        new_status = "shortlisted"
+                        auto_transitions.append(("under_review", "shortlisted"))
+                        note_msg = (
+                            f"[{today_str}] Auto-Pipeline: CV uploaded ({stored_cv_name}) -> under_review -> CV match {match_pct:.1f}% "
+                            f"(> {CV_SHORTLIST_THRESHOLD:.0f}%) -> shortlisted (slot: {slot_val})"
+                        )
+                        flash_msg = (
+                            f"Task Completed: CV uploaded for **{selected_app_id}** (**{match_pct:.1f}%** match) — "
+                            f"**shortlisted** with interview slot **{slot_val}**!"
+                        )
                 else:
                     new_status = "rejected"
                     slot_val = ""
+                    auto_transitions.append(("under_review", "rejected"))
                     note_msg = (
-                        f"[{today_str}] CV uploaded ({stored_cv_name}) -> under_review -> CV match {match_pct:.1f}% "
+                        f"[{today_str}] Auto-Pipeline: CV uploaded ({stored_cv_name}) -> under_review -> CV match {match_pct:.1f}% "
                         f"(<= {CV_SHORTLIST_THRESHOLD:.0f}%) -> rejected"
                     )
                     flash_msg = (
@@ -3170,6 +4131,18 @@ def _render_track_modify_tab(
                 fresh_apps.at[row_idx, "match_details"] = match_result["details"]
                 fresh_apps.at[row_idx, "notes"] = append_note(existing_notes, note_msg)
                 save_csv(fresh_apps, APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+
+                _log_stage_chain(
+                    my_cid,
+                    candidate_user["name"],
+                    selected_app_id,
+                    role_applied,
+                    auto_transitions,
+                    "auto_pipeline",
+                    slot_val,
+                    "auto_cv_upload",
+                    note_msg,
+                )
 
                 to_email = fresh_apps.at[row_idx, "email"].strip() or candidate_user["email"]
                 send_applicant_email(
@@ -3229,18 +4202,94 @@ def _render_track_modify_tab(
                     st.error(f"Role '{target_role}' is closed and cannot be selected.")
                     return
                 old_role = fresh_apps.at[row_idx, "role_applied"]
+                existing_cv_name = fresh_apps.at[row_idx, "cv_filename"].strip()
+                has_stored_cv, stored_cv_text = _load_stored_cv_text(existing_cv_name)
+                auto_cfg = load_automation_config()
+                new_role_id, new_jd_text, _ = _resolve_role_context(target_role, fresh_vacancies)
+                to_email = fresh_apps.at[row_idx, "email"].strip() or candidate_user["email"]
+
                 fresh_apps.at[row_idx, "role_applied"] = target_role
                 fresh_apps.at[row_idx, "status"] = "submitted"
                 fresh_apps.at[row_idx, "interview_date"] = ""
                 note_msg = f"[{today_str}] Role switched from {old_role} to {target_role}"
                 if action_note:
                     note_msg += f" ({action_note})"
-                fresh_apps.at[row_idx, "notes"] = append_note(existing_notes, note_msg)
-                save_csv(fresh_apps, APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
-                flash_msg = (
-                    f"Task Completed: Application **{selected_app_id}** switched to **{target_role}** "
-                    f"and reset to `submitted`."
-                )
+
+                if has_stored_cv:
+                    mres = score_cv_against_jd(stored_cv_text, new_jd_text, target_role)
+                    mpct = mres["match_pct"]
+                    sw_transitions: list[tuple[str, str]] = [("submitted", "under_review")]
+                    if mpct > CV_SHORTLIST_THRESHOLD:
+                        sw_slot = find_next_available_slot(
+                            fresh_apps, eval_today.date() + timedelta(days=1), exclude_app_id=selected_app_id
+                        )
+                        sw_status = (
+                            "interview_scheduled" if auto_cfg.get("auto_schedule_shortlisted", True) else "shortlisted"
+                        )
+                        sw_transitions.append(("under_review", "shortlisted"))
+                        if sw_status == "interview_scheduled":
+                            sw_transitions.append(("shortlisted", "interview_scheduled"))
+                        auto_note = (
+                            f"[{today_str}] Auto-Pipeline re-evaluated stored CV ({existing_cv_name}) "
+                            f"against {target_role} ({mpct:.1f}%) -> {sw_status} ({sw_slot})"
+                        )
+                        flash_msg = (
+                            f"Task Completed: Switched **{selected_app_id}** to **{target_role}**; stored CV "
+                            f"scored **{mpct:.1f}%** and was automatically advanced to `{sw_status}` ({sw_slot})."
+                        )
+                    else:
+                        sw_slot = ""
+                        sw_status = "rejected"
+                        sw_transitions.append(("under_review", "rejected"))
+                        auto_note = (
+                            f"[{today_str}] Auto-Pipeline re-evaluated stored CV ({existing_cv_name}) "
+                            f"against {target_role} ({mpct:.1f}% <= {CV_SHORTLIST_THRESHOLD:.0f}%) -> rejected"
+                        )
+                        flash_msg = (
+                            f"Task Completed: Switched **{selected_app_id}** to **{target_role}**; stored CV "
+                            f"scored **{mpct:.1f}%** (<= {CV_SHORTLIST_THRESHOLD:.0f}%) and was marked `rejected`."
+                        )
+                    combined_note = append_note(existing_notes, f"{note_msg} | {auto_note}")
+                    fresh_apps.at[row_idx, "status"] = sw_status
+                    fresh_apps.at[row_idx, "interview_date"] = sw_slot
+                    fresh_apps.at[row_idx, "cv_match_pct"] = f"{mpct:.1f}"
+                    fresh_apps.at[row_idx, "match_details"] = mres["details"]
+                    fresh_apps.at[row_idx, "notes"] = combined_note
+                    save_csv(fresh_apps, APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+
+                    _log_stage_chain(
+                        my_cid,
+                        candidate_user["name"],
+                        selected_app_id,
+                        target_role,
+                        sw_transitions,
+                        "auto_pipeline",
+                        sw_slot,
+                        "auto_role_switch",
+                        auto_note,
+                    )
+                    if to_email:
+                        send_applicant_email(
+                            application_id=selected_app_id,
+                            candidate_id=my_cid,
+                            candidate_name=candidate_user["name"],
+                            to_email=to_email,
+                            role_id=new_role_id,
+                            role_title=target_role,
+                            match_pct=mpct,
+                            outcome_status=sw_status,
+                            interview_slot=sw_slot,
+                            missing_terms=mres.get("missing_terms", []),
+                        )
+                else:
+                    fresh_apps.at[row_idx, "cv_match_pct"] = ""
+                    fresh_apps.at[row_idx, "match_details"] = "CV not uploaded yet for new role"
+                    fresh_apps.at[row_idx, "notes"] = append_note(existing_notes, note_msg)
+                    save_csv(fresh_apps, APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
+                    flash_msg = (
+                        f"Task Completed: Application **{selected_app_id}** switched to **{target_role}** "
+                        f"and reset to `submitted`."
+                    )
                 notify_candidate_task_completion(
                     candidate_user, flash_msg, tool_names=["switch_role"], source="portal_form"
                 )
@@ -3248,26 +4297,31 @@ def _render_track_modify_tab(
             elif mod_action == "Reschedule Interview":
                 slot_str = payload["slot_str"]
                 action_note = payload.get("action_note", "")
-                if fresh_status not in SLOT_HOLDING_STATUSES:
-                    st.error(
-                        f"Only `shortlisted` or `interview_scheduled` applications can reschedule an interview "
-                        f"(current stage: `{fresh_status}`)."
-                    )
-                    return
-                conflict = find_slot_conflict(fresh_apps, slot_str, exclude_app_id=selected_app_id)
-                if conflict:
-                    st.error(
-                        f"Time slot **{slot_str}** is already booked. Please choose another date or time."
-                    )
-                    return
-                fresh_apps.at[row_idx, "interview_date"] = slot_str
-                note_msg = f"[{today_str}] Interview rescheduled to {slot_str}: {action_note}"
-                fresh_apps.at[row_idx, "notes"] = append_note(existing_notes, note_msg)
-                save_csv(fresh_apps, APPLICATIONS_PATH, APPLICATIONS_COLUMNS)
-                flash_msg = f"Task Completed: Interview slot for **{selected_app_id}** updated to **{slot_str}**."
-                notify_candidate_task_completion(
-                    candidate_user, flash_msg, tool_names=["reschedule_interview"], source="portal_form"
+                res = submit_reschedule_request(
+                    candidate_id=my_cid,
+                    requested_slot=slot_str,
+                    reason=action_note,
+                    application_id=selected_app_id,
                 )
+                if "error" in res:
+                    st.error(res["error"])
+                    return
+                if res.get("already_pending"):
+                    flash_msg = (
+                        f"A reschedule request for **{selected_app_id}** is already pending admin confirmation."
+                    )
+                elif res.get("created_requests"):
+                    req_id = res["created_requests"][0]["request_id"]
+                    flash_msg = (
+                        f"Task Completed: Reschedule request **{req_id}** submitted for **{selected_app_id}** "
+                        f"to **{slot_str}**. An admin user must confirm it before your interview slot updates."
+                    )
+                    notify_candidate_task_completion(
+                        candidate_user, flash_msg, tool_names=["reschedule_interview"], source="portal_form"
+                    )
+                else:
+                    st.warning(res.get("message", "Could not submit reschedule request."))
+                    return
 
             else:  # Request Withdrawal (admin approval required)
                 result = submit_withdrawal_request(
@@ -3611,6 +4665,10 @@ def render_admin_dashboard(
     pending_withdrawals_df = withdrawal_requests_df[
         withdrawal_requests_df["approval_status"].str.strip().str.lower() == "pending"
     ].copy()
+    reschedule_requests_df = load_csv(RESCHEDULE_REQUESTS_PATH, RESCHEDULE_REQUESTS_COLUMNS)
+    pending_reschedules_df = reschedule_requests_df[
+        reschedule_requests_df["approval_status"].str.strip().str.lower() == "pending"
+    ].copy()
 
     open_roles_count = int((eval_vacancies_df["computed_status"] == "open").sum())
     total_candidates_count = len(candidates_df)
@@ -3645,6 +4703,131 @@ def render_admin_dashboard(
 
     # --- Tab 1: Manage Applications ---
     if selected_admin_tab == "Manage Applications":
+        st.subheader("Automated Recruitment Pipeline (Auto-Pilot)")
+        auto_cfg = load_automation_config()
+        awaiting_review_cnt = int(
+            applications_df["status"].str.strip().str.lower().isin({"submitted", "under_review"}).sum()
+        )
+        shortlisted_cnt = int(
+            (applications_df["status"].str.strip().str.lower() == "shortlisted").sum()
+        )
+        due_interviews_cnt = sum(
+            1
+            for _, arow in applications_df.iterrows()
+            if arow["status"].strip().lower() == "interview_scheduled"
+            and arow["interview_date"].strip()
+            and parse_interview_slot(arow["interview_date"].strip(), eval_today)[0] <= eval_today.date()
+        )
+        ap1, ap2, ap3 = st.columns(3)
+        ap1.metric("Pending Review / CV", awaiting_review_cnt)
+        ap2.metric("Shortlisted Awaiting Slot", shortlisted_cnt)
+        ap3.metric("Due / Past Interviews", due_interviews_cnt)
+
+        with st.expander("Auto-Pilot Rules & One-Click Full Pipeline Execution", expanded=False):
+            cfg_c1, cfg_c2 = st.columns(2)
+            with cfg_c1:
+                cfg_on_load = st.checkbox(
+                    "Auto-Pilot on Startup / Page Load (CVs, closed roles, shortlisted slots)",
+                    value=auto_cfg["auto_pilot_on_load"],
+                    key="cfg_auto_pilot_on_load",
+                )
+                cfg_sched = st.checkbox(
+                    "Auto-Schedule Shortlisted → Interview Scheduled",
+                    value=auto_cfg["auto_schedule_shortlisted"],
+                    key="cfg_auto_schedule_shortlisted",
+                )
+                cfg_closed = st.checkbox(
+                    "Auto-Reject Applications for Closed / Expired Roles",
+                    value=auto_cfg["auto_close_expired_role_apps"],
+                    key="cfg_auto_close_expired_role_apps",
+                )
+            with cfg_c2:
+                cfg_no_cv = st.checkbox(
+                    "Auto-Review Profiles Without CV (Score Skills + Notes vs JD)",
+                    value=auto_cfg["auto_review_without_cv"],
+                    key="cfg_auto_review_without_cv",
+                )
+                cfg_finalize = st.checkbox(
+                    "Auto-Finalize Past-Date Interviews (Hire if > 75%, Else Reject)",
+                    value=auto_cfg["auto_finalize_due_interviews"],
+                    key="cfg_auto_finalize_due_interviews",
+                )
+
+            b_save_cfg, b_run_now = st.columns(2)
+            with b_save_cfg:
+                if st.button("Save Auto-Pilot Rules", key="save_autopilot_cfg_btn"):
+                    save_automation_config(
+                        {
+                            "auto_pilot_on_load": cfg_on_load,
+                            "auto_schedule_shortlisted": cfg_sched,
+                            "auto_close_expired_role_apps": cfg_closed,
+                            "auto_review_without_cv": cfg_no_cv,
+                            "auto_finalize_due_interviews": cfg_finalize,
+                        }
+                    )
+                    st.session_state["admin_flash"] = ("success", "Auto-Pilot automation rules saved.")
+                    st.rerun()
+            with b_run_now:
+                if st.button("Run Full End-to-End Auto-Pilot Now", type="primary", key="run_full_autopilot_btn"):
+                    run_events = run_automated_recruitment_pipeline(
+                        eval_today=eval_today,
+                        actor=admin_user["username"],
+                        include_without_cv=cfg_no_cv,
+                        finalize_due_interviews=cfg_finalize,
+                        auto_schedule_shortlisted=cfg_sched,
+                        auto_close_expired_roles=cfg_closed,
+                    )
+                    st.session_state["last_autopilot_events"] = run_events
+                    st.session_state["admin_flash"] = (
+                        "success" if run_events else "info",
+                        f"Auto-Pilot completed: **{len(run_events)}** application(s) automatically processed."
+                        if run_events
+                        else "Auto-Pilot checked all active applications — everything is already up to date.",
+                    )
+                    st.rerun()
+
+        last_ap_events = st.session_state.pop("last_autopilot_events", None)
+        if last_ap_events:
+            st.markdown("##### Latest Auto-Pilot Transitions")
+            st.dataframe(pd.DataFrame(last_ap_events), width="stretch", hide_index=True)
+
+        st.divider()
+        st.subheader(f"Pending Interview Reschedule Confirmations ({len(pending_reschedules_df)})")
+        if pending_reschedules_df.empty:
+            st.caption("No candidate interview reschedule requests awaiting admin confirmation.")
+        else:
+            for _, rreq in pending_reschedules_df.iterrows():
+                r_req_id = rreq["request_id"].strip()
+                with st.container(border=True):
+                    rinfo_col, ract_col = st.columns([3, 1])
+                    with rinfo_col:
+                        st.markdown(
+                            f"**{r_req_id}** — `{rreq['application_id']}` • "
+                            f"**{rreq['candidate_name']}** (`{rreq['candidate_id']}`) for **{rreq['role_applied']}**"
+                        )
+                        st.caption(
+                            f"Current Slot: `{rreq['current_interview_date'] or 'Unscheduled'}` → "
+                            f"Requested Slot: **{rreq['requested_interview_date']}** | "
+                            f"Reason: {rreq['reason']} | Requested: {rreq['requested_at']}"
+                        )
+                    with ract_col:
+                        rb1, rb2 = st.columns(2)
+                        with rb1:
+                            if st.button("Confirm", type="primary", key=f"approve_rsc_{r_req_id}"):
+                                ok, msg = review_reschedule_request(
+                                    r_req_id, approve=True, admin_username=admin_user["username"]
+                                )
+                                st.session_state["admin_flash"] = ("success" if ok else "error", msg)
+                                st.rerun()
+                        with rb2:
+                            if st.button("Decline", key=f"reject_rsc_{r_req_id}"):
+                                ok, msg = review_reschedule_request(
+                                    r_req_id, approve=False, admin_username=admin_user["username"]
+                                )
+                                st.session_state["admin_flash"] = ("info" if ok else "error", msg)
+                                st.rerun()
+
+        st.divider()
         st.subheader(f"Pending Withdrawal Approvals ({len(pending_withdrawals_df)})")
         if pending_withdrawals_df.empty:
             st.caption("No candidate withdrawal requests awaiting approval.")
@@ -3841,6 +5024,12 @@ def render_admin_dashboard(
                 cid_changed = fresh_apps.at[row_idx, "candidate_id"].strip()
                 cname_changed = fresh_apps.at[row_idx, "candidate_name"].strip()
                 role_changed = fresh_apps.at[row_idx, "role_applied"].strip()
+                to_email_changed = fresh_apps.at[row_idx, "email"].strip()
+                cv_pct_raw = fresh_apps.at[row_idx, "cv_match_pct"].strip()
+                try:
+                    cv_pct_float = float(cv_pct_raw) if cv_pct_raw else 0.0
+                except ValueError:
+                    cv_pct_float = 0.0
                 updated_notes_val = new_notes.strip()
                 status_did_change = new_status.strip().lower() != latest_status
                 slot_did_change = final_interview_val != old_interview_val
@@ -3872,6 +5061,34 @@ def render_admin_dashboard(
                         source="admin_pipeline",
                         details=updated_notes_val,
                     )
+                    if status_did_change and new_status in {"shortlisted", "interview_scheduled", "hired", "rejected"}:
+                        r_id, _, _ = _resolve_role_context(role_changed, eval_vacancies_df)
+                        if to_email_changed:
+                            send_applicant_email(
+                                application_id=selected_app_id,
+                                candidate_id=cid_changed,
+                                candidate_name=cname_changed,
+                                to_email=to_email_changed,
+                                role_id=r_id,
+                                role_title=role_changed,
+                                match_pct=cv_pct_float,
+                                outcome_status=new_status,
+                                interview_slot=final_interview_val,
+                            )
+                        cand_note_payload = {
+                            "candidate_id": cid_changed,
+                            "name": cname_changed,
+                            "email": to_email_changed,
+                        }
+                        slot_suffix = f" (interview slot: **{final_interview_val}**)" if final_interview_val else ""
+                        notify_candidate_task_completion(
+                            cand_note_payload,
+                            f"Application Update: Your application **{selected_app_id}** ({role_changed}) "
+                            f"status was updated to **{new_status}**{slot_suffix}.",
+                            tool_names=["admin_update_application"],
+                            source="admin_review",
+                            prefix_task_completed=False,
+                        )
 
                 if new_status == "interview_scheduled":
                     _notify_hr_slack_if_configured(
@@ -4358,6 +5575,17 @@ def main() -> None:
     _sync_streamlit_secrets_to_env()
     ensure_csv_files()
     eval_today = get_eval_today()
+
+    auto_cfg = load_automation_config()
+    if auto_cfg.get("auto_pilot_on_load", True):
+        run_automated_recruitment_pipeline(
+            eval_today=eval_today,
+            actor="auto_pipeline",
+            include_without_cv=auto_cfg.get("auto_review_without_cv", False),
+            finalize_due_interviews=auto_cfg.get("auto_finalize_due_interviews", False),
+            auto_schedule_shortlisted=auto_cfg.get("auto_schedule_shortlisted", True),
+            auto_close_expired_roles=auto_cfg.get("auto_close_expired_role_apps", True),
+        )
 
     candidates_df = load_csv(CANDIDATES_PATH, CANDIDATES_COLUMNS)
     vacancies_df = load_csv(VACANCIES_PATH, VACANCIES_COLUMNS)

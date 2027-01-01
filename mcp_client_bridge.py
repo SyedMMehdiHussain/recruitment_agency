@@ -155,7 +155,11 @@ MUTATING_CANDIDATE_TOOLS = {
     "withdraw_application",
     "reschedule_interview",
 }
-ADMIN_ONLY_MCP_TOOLS = {"post_slack_message", "list_slack_channels"}
+ADMIN_ONLY_MCP_TOOLS = {
+    "post_slack_message",
+    "list_slack_channels",
+    "run_auto_recruitment_pipeline",
+}
 
 
 def _guardrails_file_path() -> Path:
@@ -381,8 +385,9 @@ def _describe_pending_action(tool_name: str, args: dict[str, Any]) -> str:
         return f"add skill '{args.get('new_skill', '')}' to your profile and applications ({cid})"
     if tool_name == "reschedule_interview":
         return (
-            f"reschedule your interview for {cid} to "
-            f"{args.get('interview_date', '')} at {args.get('interview_time', '')}"
+            f"submit an interview reschedule request for {cid} to "
+            f"{args.get('interview_date', '')} at {args.get('interview_time', '')} "
+            "(pending admin confirmation)"
         )
     if tool_name == "withdraw_application":
         return f"submit a withdrawal request for {cid} (reason: {args.get('reason', 'Not provided')})"
@@ -399,10 +404,24 @@ def _format_executed_action_reply(tool_name: str, result_dict: dict[str, Any]) -
             f"`{result_dict.get('candidate_id', '')}` (updated applications: `{apps}`)."
         )
     if tool_name == "reschedule_interview":
+        created = result_dict.get("created_requests") or []
+        if created:
+            ids = ", ".join(
+                f"`{r.get('request_id', '')}` ({r.get('application_id', '')} -> {r.get('requested_interview_date', '')})"
+                for r in created
+            )
+            return (
+                f"Task Completed: Submitted interview reschedule request {ids}. "
+                "An admin user must confirm it in the Admin Dashboard before your interview slot changes."
+            )
+        already = ", ".join(result_dict.get("already_pending") or [])
+        if already:
+            return f"An interview reschedule request is already pending admin confirmation for application(s): `{already}`."
         apps = ", ".join(result_dict.get("updated_applications") or []) or "none"
+        slot_val = result_dict.get("requested_interview_datetime") or result_dict.get("new_interview_datetime", "")
         return (
-            f"Task Completed: Your interview for `{result_dict.get('candidate_id', '')}` (`{apps}`) "
-            f"has been rescheduled to **{result_dict.get('new_interview_datetime', '')}**."
+            f"Task Completed: Submitted interview reschedule request for `{result_dict.get('candidate_id', '')}` (`{apps}`) "
+            f"for **{slot_val}** (pending admin confirmation)."
         )
     if tool_name == "withdraw_application":
         if result_dict.get("status") == "not_eligible":
@@ -672,8 +691,8 @@ async def _async_run_mcp_gemini_turn(
         "Always rely on live MCP tool results rather than guessing. "
         "1) Whenever a user asks what roles/jobs are open or asks for help finding a job, call `list_open_vacancies` (or `check_vacancy(role='all')`). "
         "2) When check_vacancy returns computed_status='closed', explain why. "
-        "3) When withdraw_application returns status='pending_admin_approval', inform the user that their "
-        "withdrawal request has been queued for Admin Dashboard approval. "
+        "3) When withdraw_application or reschedule_interview returns status='pending_admin_approval', inform the user that their "
+        "request has been queued for Admin Dashboard confirmation before taking effect. "
         "4) MANDATORY CONFIRMATION BEFORE CHANGES: Before making ANY change using `update_skill`, "
         "`reschedule_interview`, or `withdraw_application`, you MUST first ask the candidate a clear confirmation "
         "question summarizing the exact change (e.g., skill name, new interview date & time, or withdrawal reason) "

@@ -1,0 +1,80 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+6 0 obj
+<< /Length 1006 >>
+stream
+BT
+/F2 15 Tf
+50 760 Td
+(COMMERCIAL TAX INVOICE - INV-2026-4410) Tj
+/F1 10.5 Tf
+0 -22 Td
+/F1 10.5 Tf
+(Invoice Number: INV-2026-4410 | Issue Date: 15 December 2026) Tj
+0 -14 Td
+/F1 10.5 Tf
+(Vendor: Roundrock Office Supplies Ltd | Tax ID: NTN-7748291-4) Tj
+0 -14 Td
+/F1 10.5 Tf
+(Billing Address: 42 Blue Area, Sector G-7, Islamabad, Pakistan) Tj
+0 -14 Td
+0 -6 Td
+/F2 11.5 Tf
+(Itemized Charges:) Tj
+0 -14 Td
+/F1 10.5 Tf
+(1. Ergonomic Desk Chairs \(Qty 6 x $220.00\) ............... $1,320.00) Tj
+0 -14 Td
+/F1 10.5 Tf
+(2. 27-inch IPS Monitors \(Qty 4 x $310.00\) ................ $1,240.00) Tj
+0 -14 Td
+/F1 10.5 Tf
+(3. USB-C Docking Stations \(Qty 4 x $95.00\) ............... $380.00) Tj
+0 -14 Td
+0 -6 Td
+/F2 11.5 Tf
+(Payment Summary:) Tj
+0 -14 Td
+/F1 10.5 Tf
+(Subtotal: $2,940.00) Tj
+0 -14 Td
+/F1 10.5 Tf
+(Tax Total \(15% GST\): $441.00) Tj
+0 -14 Td
+/F1 10.5 Tf
+(Amount Due: $3,381.00) Tj
+0 -14 Td
+/F1 10.5 Tf
+(Please remit wire payment within 14 business days quoting Invoice # INV-2026-4410.) Tj
+0 -14 Td
+ET
+endstream
+endobj
+xref
+0 7
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000251 00000 n 
+0000000321 00000 n 
+0000000396 00000 n 
+trailer
+<< /Size 7 /Root 1 0 R >>
+startxref
+1454
+%%EOF

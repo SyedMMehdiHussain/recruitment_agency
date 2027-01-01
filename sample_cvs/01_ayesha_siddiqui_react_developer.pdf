@@ -1,0 +1,94 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+6 0 obj
+<< /Length 1543 >>
+stream
+BT
+/F2 15 Tf
+50 760 Td
+(CURRICULUM VITAE - AYESHA SIDDIQUI) Tj
+/F1 10.5 Tf
+0 -22 Td
+/F1 10.5 Tf
+(Email: ayesha.siddiqui.dev@example.com | Phone: +92 300 4112233) Tj
+0 -14 Td
+/F1 10.5 Tf
+(Location: Lahore, Pakistan | LinkedIn: linkedin.com/in/ayesha-react | GitHub: github.com/ayesha-ui) Tj
+0 -14 Td
+0 -6 Td
+/F2 11.5 Tf
+(Professional Summary:) Tj
+0 -14 Td
+/F1 10.5 Tf
+(Senior Frontend Engineer with 5+ years of experience building responsive, accessible web) Tj
+0 -14 Td
+/F1 10.5 Tf
+(applications using React, TypeScript, JavaScript, and Next.js with Redux and REST APIs.) Tj
+0 -14 Td
+0 -6 Td
+/F2 11.5 Tf
+(Technical Skills:) Tj
+0 -14 Td
+/F1 10.5 Tf
+(React, TypeScript, JavaScript, Next.js, HTML5, CSS3, Redux, REST APIs, GraphQL, Jest, Git) Tj
+0 -14 Td
+0 -6 Td
+/F2 11.5 Tf
+(Work Experience:) Tj
+0 -14 Td
+/F1 10.5 Tf
+(Senior React Developer | PixelForge Labs \(2022 - Present\)) Tj
+0 -14 Td
+/F1 10.5 Tf
+(- Architected reusable UI component libraries in React and TypeScript.) Tj
+0 -14 Td
+/F1 10.5 Tf
+(- Integrated REST APIs and GraphQL endpoints while optimizing Core Web Vitals.) Tj
+0 -14 Td
+/F1 10.5 Tf
+(- Wrote comprehensive unit and integration tests using Jest and React Testing Library.) Tj
+0 -14 Td
+/F1 10.5 Tf
+(Frontend Developer | CloudScale Studio \(2020 - 2022\)) Tj
+0 -14 Td
+/F1 10.5 Tf
+(- Built Next.js and Redux dashboards using HTML5, CSS3, and Git workflows.) Tj
+0 -14 Td
+0 -6 Td
+/F2 11.5 Tf
+(Education:) Tj
+0 -14 Td
+/F1 10.5 Tf
+(Bachelor of Science in Computer Science, FAST-NUCES \(2016 - 2020\) | CGPA: 3.7/4.0) Tj
+0 -14 Td
+ET
+endstream
+endobj
+xref
+0 7
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000251 00000 n 
+0000000321 00000 n 
+0000000396 00000 n 
+trailer
+<< /Size 7 /Root 1 0 R >>
+startxref
+1991
+%%EOF

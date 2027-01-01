@@ -1,0 +1,91 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+6 0 obj
+<< /Length 1414 >>
+stream
+BT
+/F2 15 Tf
+50 760 Td
+(CURRICULUM VITAE - ZARA KHAN) Tj
+/F1 10.5 Tf
+0 -22 Td
+/F1 10.5 Tf
+(Email: zara.khan.ds@example.com | Phone: +92 345 1122445) Tj
+0 -14 Td
+/F1 10.5 Tf
+(Location: Islamabad, Pakistan | LinkedIn: linkedin.com/in/zara-khan-ds) Tj
+0 -14 Td
+0 -6 Td
+/F2 11.5 Tf
+(Professional Summary:) Tj
+0 -14 Td
+/F1 10.5 Tf
+(Data Scientist with 4 years of experience in statistical modeling, A/B testing,) Tj
+0 -14 Td
+/F1 10.5 Tf
+(feature engineering, and predictive modeling using Python, SQL, Pandas, and Scikit-learn.) Tj
+0 -14 Td
+0 -6 Td
+/F2 11.5 Tf
+(Technical Skills:) Tj
+0 -14 Td
+/F1 10.5 Tf
+(Python, SQL, Machine Learning, Statistics, Pandas, Scikit-learn, Data Visualization, A/B Testing, Feature Engineering, Predictive Modeling) Tj
+0 -14 Td
+0 -6 Td
+/F2 11.5 Tf
+(Work Experience:) Tj
+0 -14 Td
+/F1 10.5 Tf
+(Data Scientist | MetricWave Analytics \(2022 - Present\)) Tj
+0 -14 Td
+/F1 10.5 Tf
+(- Designed online A/B tests and built churn predictive models in Python and Scikit-learn.) Tj
+0 -14 Td
+/F1 10.5 Tf
+(- Engineered behavioral features in SQL and Pandas and presented insights to leadership.) Tj
+0 -14 Td
+/F1 10.5 Tf
+(Data Analyst | InsightHub \(2020 - 2022\)) Tj
+0 -14 Td
+/F1 10.5 Tf
+(- Conducted exploratory data analysis and executive data visualization dashboards.) Tj
+0 -14 Td
+0 -6 Td
+/F2 11.5 Tf
+(Education:) Tj
+0 -14 Td
+/F1 10.5 Tf
+(MSc Data Science, LUMS Lahore \(2018 - 2020\)) Tj
+0 -14 Td
+ET
+endstream
+endobj
+xref
+0 7
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000251 00000 n 
+0000000321 00000 n 
+0000000396 00000 n 
+trailer
+<< /Size 7 /Root 1 0 R >>
+startxref
+1862
+%%EOF

@@ -4,7 +4,7 @@ import argparse
 import csv
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +47,20 @@ WITHDRAWAL_REQUESTS_COLUMNS = [
     "candidate_id",
     "candidate_name",
     "role_applied",
+    "reason",
+    "requested_at",
+    "approval_status",
+    "reviewed_by",
+    "reviewed_at",
+]
+RESCHEDULE_REQUESTS_COLUMNS = [
+    "request_id",
+    "application_id",
+    "candidate_id",
+    "candidate_name",
+    "role_applied",
+    "current_interview_date",
+    "requested_interview_date",
     "reason",
     "requested_at",
     "approval_status",
@@ -582,9 +596,10 @@ def reschedule_interview(
     candidate_id: str,
     interview_date: str,
     interview_time: str,
+    reason: str = "",
     auth_candidate_id: str = "",
 ) -> dict[str, Any]:
-    """Reschedule a shortlisted or interview_scheduled candidate's interview date and time without overbooking."""
+    """Queue an interview reschedule request in reschedule_requests.csv for Admin Dashboard confirmation without overbooking."""
     try:
         if (auth_candidate_id or "").strip() and (
             not isinstance(candidate_id, str) or not candidate_id.strip()
@@ -625,10 +640,13 @@ def reschedule_interview(
         new_date_str = parsed_date.strftime("%Y-%m-%d")
         new_time_str = parsed_time.strftime("%H:%M")
         new_slot = f"{new_date_str} {new_time_str}"
+        clean_reason = reason.strip() if isinstance(reason, str) and reason.strip() else "Candidate requested reschedule via chat/Slack"
 
         data_dir = _data_dir()
         apps_path = data_dir / "applications.csv"
+        req_path = data_dir / "reschedule_requests.csv"
         apps_df = _load_csv_safe(apps_path, APPLICATIONS_COLUMNS)
+        requests_df = _load_csv_safe(req_path, RESCHEDULE_REQUESTS_COLUMNS)
 
         target_id = candidate_id.strip().lower()
         matches = apps_df[apps_df["candidate_id"].str.strip().str.lower() == target_id]
@@ -645,7 +663,7 @@ def reschedule_interview(
                 )
             }
 
-        # Prevent overbooking against other candidates holding the exact slot
+        # Prevent overbooking against booked applications and pending reschedule requests
         for _, row in apps_df.iterrows():
             if (
                 row["candidate_id"].strip().lower() != target_id
@@ -659,26 +677,88 @@ def reschedule_interview(
                     )
                 }
 
+        for _, req_row in requests_df.iterrows():
+            if (
+                req_row["approval_status"].strip().lower() == "pending"
+                and req_row["candidate_id"].strip().lower() != target_id
+                and _normalize_slot_string(req_row["requested_interview_date"]) == new_slot
+            ):
+                return {
+                    "error": (
+                        f"Slot {new_slot} is already requested and pending admin confirmation for "
+                        f"{req_row['application_id'].strip()}. Please choose another date or time."
+                    )
+                }
+
+        pending_app_ids = set(
+            requests_df.loc[
+                requests_df["approval_status"].str.strip().str.lower() == "pending", "application_id"
+            ]
+            .str.strip()
+            .str.lower()
+        )
+
         today_str = datetime.now().strftime("%Y-%m-%d")
-        updated_ids: list[str] = []
+        now_str = datetime.now().isoformat(timespec="seconds")
+        created_requests: list[dict[str, str]] = []
+        already_pending: list[str] = []
         matched_id = candidate_id.strip()
+
         for idx in eligible.index:
             matched_id = apps_df.at[idx, "candidate_id"].strip()
-            apps_df.at[idx, "interview_date"] = new_slot
+            aid = apps_df.at[idx, "application_id"].strip()
+            if aid.lower() in pending_app_ids:
+                already_pending.append(aid)
+                continue
+
+            next_num = _max_trailing_number(requests_df["request_id"], default=0) + 1
+            req_id = f"RSC-{next_num:03d}"
+            curr_slot = apps_df.at[idx, "interview_date"].strip()
+            new_req = {
+                "request_id": req_id,
+                "application_id": aid,
+                "candidate_id": matched_id,
+                "candidate_name": apps_df.at[idx, "candidate_name"].strip(),
+                "role_applied": apps_df.at[idx, "role_applied"].strip(),
+                "current_interview_date": curr_slot,
+                "requested_interview_date": new_slot,
+                "reason": clean_reason,
+                "requested_at": now_str,
+                "approval_status": "pending",
+                "reviewed_by": "",
+                "reviewed_at": "",
+            }
+            requests_df = pd.concat([requests_df, pd.DataFrame([new_req])], ignore_index=True)
+            created_requests.append(new_req)
+
             apps_df.at[idx, "notes"] = _append_note(
                 apps_df.at[idx, "notes"],
-                f"[{today_str}] Interview rescheduled via MCP to {new_slot}",
+                f"[{today_str}] Reschedule to {new_slot} requested via MCP ({req_id}, pending admin confirmation): {clean_reason}",
             )
-            updated_ids.append(apps_df.at[idx, "application_id"].strip())
 
-        _save_csv_safe(apps_df, apps_path, APPLICATIONS_COLUMNS)
+        if created_requests:
+            _save_csv_safe(requests_df, req_path, RESCHEDULE_REQUESTS_COLUMNS)
+            _save_csv_safe(apps_df, apps_path, APPLICATIONS_COLUMNS)
+            summary = ", ".join(
+                f"{r['request_id']} ({r['application_id']} -> {r['requested_interview_date']})"
+                for r in created_requests
+            )
+            _notify_slack_hr(
+                f":calendar: *Pending Interview Reschedule Request* for `{matched_id}` "
+                f"({created_requests[0]['candidate_name']}): {summary}\n"
+                "Confirm or decline in the Admin Dashboard.",
+                candidate_id=matched_id,
+            )
+
         return {
-            "status": "rescheduled",
+            "status": "pending_admin_approval",
             "candidate_id": matched_id,
             "interview_date": new_date_str,
             "interview_time": new_time_str,
-            "new_interview_datetime": new_slot,
-            "updated_applications": updated_ids,
+            "requested_interview_datetime": new_slot,
+            "created_requests": created_requests,
+            "already_pending": already_pending,
+            "message": "Reschedule request submitted. An admin user must confirm it in the Admin Dashboard before your interview slot changes.",
         }
     except Exception as exc:
         return {"error": str(exc)}
@@ -731,6 +811,236 @@ def list_slack_channels() -> dict[str, Any]:
         return {"channels": channels, "count": len(channels)}
     except SlackApiError as exc:
         return {"error": str(exc.response.get("error", exc))}
+    except Exception as exc:
+        return {"error": str(exc)}
+
+
+@mcp.tool()
+def run_auto_recruitment_pipeline(
+    evaluate_without_cv: bool = False,
+    finalize_due_interviews: bool = False,
+) -> dict[str, Any]:
+    """Run automated pipeline progression (closed roles, CV/profile scoring, shortlisting, slot booking, due interview outcomes)."""
+    try:
+        data_dir = _data_dir()
+        eval_today = pd.Timestamp(datetime.now().replace(hour=0, minute=0, second=0, microsecond=0))
+        today_str = eval_today.strftime("%Y-%m-%d")
+
+        apps_path = data_dir / "applications.csv"
+        cands_path = data_dir / "candidates.csv"
+        logs_path = data_dir / "candidate_status_logs.csv"
+        apps_df = _load_csv_safe(apps_path, APPLICATIONS_COLUMNS)
+        cands_df = _load_csv_safe(cands_path, CANDIDATES_COLUMNS)
+        log_cols = [
+            "log_id",
+            "timestamp",
+            "candidate_id",
+            "candidate_name",
+            "application_id",
+            "role_applied",
+            "old_status",
+            "new_status",
+            "interview_date",
+            "changed_by",
+            "source",
+            "details",
+        ]
+        logs_df = _load_csv_safe(logs_path, log_cols)
+
+        all_vacs = _all_evaluated_vacancies()
+        vac_by_role = {v["role"].strip().lower(): v for v in all_vacs}
+        cand_map = {
+            r["candidate_id"].strip().lower(): r for _, r in cands_df.iterrows() if r["candidate_id"].strip()
+        }
+
+        def next_free_slot(df_ref: pd.DataFrame, exclude_aid: str) -> str:
+            slots = ["09:00", "09:30", "10:00", "10:30", "11:00", "11:30", "14:00", "15:00", "16:00"]
+            booked = {
+                _normalize_slot_string(r["interview_date"])
+                for _, r in df_ref.iterrows()
+                if r["application_id"].strip() != exclude_aid
+                and r["status"].strip().lower() in SLOT_HOLDING_STATUSES
+                and r["interview_date"].strip()
+            }
+            for day_off in range(1, 21):
+                dstr = (eval_today.date() + timedelta(days=day_off)).strftime("%Y-%m-%d")
+                for tstr in slots:
+                    cand_slot = f"{dstr} {tstr}"
+                    if cand_slot not in booked:
+                        return cand_slot
+            return f"{(eval_today.date() + timedelta(days=1)).strftime('%Y-%m-%d')} 09:00"
+
+        def score_text_vs_jd(text_val: str, jd_text: str, role_title: str) -> float:
+            stopwords = {"and", "the", "for", "with", "using", "in", "of", "to", "a", "an", "on"}
+            req_skills: list[str] = []
+            for ln in (jd_text or "").splitlines():
+                if ln.strip().lower().startswith(("required skills:", "skills:", "core skills:")):
+                    for part in re.split(r"[,;|•]+", ln.split(":", 1)[1]):
+                        if part.strip():
+                            req_skills.append(part.strip().lower())
+            if not req_skills:
+                req_skills = [
+                    tok
+                    for tok in re.findall(r"[a-zA-Z0-9+#./-]+", f"{role_title} {jd_text}".lower())
+                    if len(tok) >= 2 and tok not in stopwords
+                ][:12]
+            norm_text = re.sub(r"\s+", " ", (text_val or "").lower())
+            text_toks = set(re.findall(r"[a-z0-9+#./-]+", norm_text))
+            matched = 0
+            for sk in req_skills:
+                if re.search(r"(?<![a-z0-9])" + re.escape(sk) + r"(?![a-z0-9])", norm_text):
+                    matched += 1
+            cov = matched / max(len(req_skills), 1)
+            jd_kw = {t for t in re.findall(r"[a-z0-9+#./-]+", jd_text.lower()) if len(t) >= 3 and t not in stopwords}
+            kw_ov = (len(jd_kw & text_toks) / len(jd_kw)) if jd_kw else cov
+            return round(min(100.0, max(0.0, (0.75 * cov + 0.25 * min(1.0, kw_ov / 0.45)) * 100.0)), 1)
+
+        def read_cv_text(cv_name: str) -> str:
+            if not cv_name:
+                return ""
+            cpath = data_dir / "uploaded_cvs" / cv_name
+            if not cpath.exists():
+                return ""
+            ext = cpath.suffix.lower()
+            try:
+                if ext == ".pdf":
+                    import pypdf
+
+                    return "\n".join(p.extract_text() or "" for p in pypdf.PdfReader(str(cpath)).pages).strip()
+                if ext == ".docx":
+                    import docx
+
+                    return "\n".join(p.text for p in docx.Document(str(cpath)).paragraphs if p.text.strip()).strip()
+                return cpath.read_text(encoding="utf-8", errors="replace").strip()
+            except Exception:
+                return ""
+
+        def add_log(row_obj: pd.Series, old_s: str, new_s: str, slot_s: str, src: str, detail_s: str) -> None:
+            nonlocal logs_df
+            n = _max_trailing_number(logs_df["log_id"], default=0) + 1
+            logs_df = pd.concat(
+                [
+                    logs_df,
+                    pd.DataFrame(
+                        [
+                            {
+                                "log_id": f"LOG-{n:03d}",
+                                "timestamp": datetime.now().isoformat(timespec="seconds"),
+                                "candidate_id": row_obj["candidate_id"].strip(),
+                                "candidate_name": row_obj["candidate_name"].strip(),
+                                "application_id": row_obj["application_id"].strip(),
+                                "role_applied": row_obj["role_applied"].strip(),
+                                "old_status": old_s,
+                                "new_status": new_s,
+                                "interview_date": slot_s if new_s in SLOT_HOLDING_STATUSES else "",
+                                "changed_by": "mcp_auto_pipeline",
+                                "source": src,
+                                "details": detail_s,
+                            }
+                        ]
+                    ),
+                ],
+                ignore_index=True,
+            )
+
+        events: list[dict[str, Any]] = []
+        dirty = False
+
+        for idx in apps_df.index:
+            st_cur = apps_df.at[idx, "status"].strip().lower()
+            if st_cur in TERMINAL_STATUSES:
+                continue
+            aid = apps_df.at[idx, "application_id"].strip()
+            cid = apps_df.at[idx, "candidate_id"].strip()
+            role = apps_df.at[idx, "role_applied"].strip()
+            vac = vac_by_role.get(role.lower(), {"computed_status": "closed", "description": role})
+            is_open = vac["computed_status"] == "open"
+            jd = vac.get("description", role)
+            slot_cur = apps_df.at[idx, "interview_date"].strip()
+            cv_file = apps_df.at[idx, "cv_filename"].strip()
+            notes_cur = apps_df.at[idx, "notes"]
+
+            if st_cur in {"submitted", "under_review"} and not is_open:
+                note_s = f"[{today_str}] MCP Auto-Pilot: Vacancy '{role}' closed -> rejected"
+                apps_df.at[idx, "status"] = "rejected"
+                apps_df.at[idx, "interview_date"] = ""
+                apps_df.at[idx, "notes"] = _append_note(notes_cur, note_s)
+                add_log(apps_df.loc[idx], st_cur, "rejected", "", "mcp_auto_closed_role", note_s)
+                events.append({"application_id": aid, "from": st_cur, "to": "rejected", "reason": "Vacancy closed"})
+                dirty = True
+                continue
+
+            if st_cur in {"submitted", "under_review"}:
+                cv_txt = read_cv_text(cv_file)
+                if cv_txt or evaluate_without_cv:
+                    cand = cand_map.get(cid.lower(), {})
+                    basis = cv_txt or f"Skills: {cand.get('skills', '')} Years: {cand.get('years', '')} {notes_cur}"
+                    pct = score_text_vs_jd(basis, jd, role)
+                    if pct > 75.0:
+                        slot_new = slot_cur or next_free_slot(apps_df, aid)
+                        apps_df.at[idx, "status"] = "interview_scheduled"
+                        apps_df.at[idx, "interview_date"] = slot_new
+                        apps_df.at[idx, "cv_match_pct"] = f"{pct:.1f}"
+                        note_s = f"[{today_str}] MCP Auto-Pilot ({pct:.1f}% > 75%) -> shortlisted -> interview_scheduled ({slot_new})"
+                        apps_df.at[idx, "notes"] = _append_note(notes_cur, note_s)
+                        if st_cur == "submitted":
+                            add_log(apps_df.loc[idx], "submitted", "under_review", "", "mcp_auto_review", note_s)
+                        add_log(apps_df.loc[idx], "under_review", "shortlisted", slot_new, "mcp_auto_review", note_s)
+                        add_log(apps_df.loc[idx], "shortlisted", "interview_scheduled", slot_new, "mcp_auto_review", note_s)
+                        events.append({"application_id": aid, "from": st_cur, "to": "interview_scheduled", "score": pct})
+                    else:
+                        apps_df.at[idx, "status"] = "rejected"
+                        apps_df.at[idx, "interview_date"] = ""
+                        apps_df.at[idx, "cv_match_pct"] = f"{pct:.1f}"
+                        note_s = f"[{today_str}] MCP Auto-Pilot ({pct:.1f}% <= 75%) -> rejected"
+                        apps_df.at[idx, "notes"] = _append_note(notes_cur, note_s)
+                        if st_cur == "submitted":
+                            add_log(apps_df.loc[idx], "submitted", "under_review", "", "mcp_auto_review", note_s)
+                        add_log(apps_df.loc[idx], "under_review", "rejected", "", "mcp_auto_review", note_s)
+                        events.append({"application_id": aid, "from": st_cur, "to": "rejected", "score": pct})
+                    dirty = True
+                continue
+
+            if st_cur == "shortlisted":
+                slot_new = slot_cur or next_free_slot(apps_df, aid)
+                apps_df.at[idx, "status"] = "interview_scheduled"
+                apps_df.at[idx, "interview_date"] = slot_new
+                note_s = f"[{today_str}] MCP Auto-Pilot scheduled shortlisted application -> {slot_new}"
+                apps_df.at[idx, "notes"] = _append_note(notes_cur, note_s)
+                add_log(apps_df.loc[idx], "shortlisted", "interview_scheduled", slot_new, "mcp_auto_schedule", note_s)
+                events.append({"application_id": aid, "from": "shortlisted", "to": "interview_scheduled", "interview_date": slot_new})
+                dirty = True
+                continue
+
+            if finalize_due_interviews and st_cur == "interview_scheduled" and slot_cur:
+                date_part = slot_cur.split()[0]
+                try:
+                    slot_dt = datetime.strptime(date_part, "%Y-%m-%d").date()
+                except ValueError:
+                    slot_dt = eval_today.date() + timedelta(days=1)
+                if slot_dt <= eval_today.date():
+                    pct_str = apps_df.at[idx, "cv_match_pct"].strip()
+                    if pct_str:
+                        pct = float(pct_str)
+                    else:
+                        cand = cand_map.get(cid.lower(), {})
+                        cv_txt = read_cv_text(cv_file)
+                        basis = cv_txt or f"Skills: {cand.get('skills', '')} Years: {cand.get('years', '')} {notes_cur}"
+                        pct = score_text_vs_jd(basis, jd, role)
+                        apps_df.at[idx, "cv_match_pct"] = f"{pct:.1f}"
+                    nxt = "hired" if (is_open and pct > 75.0) else "rejected"
+                    apps_df.at[idx, "status"] = nxt
+                    note_s = f"[{today_str}] MCP Auto-Pilot finalized interview ({slot_cur}, {pct:.1f}%) -> {nxt}"
+                    apps_df.at[idx, "notes"] = _append_note(notes_cur, note_s)
+                    add_log(apps_df.loc[idx], "interview_scheduled", nxt, slot_cur, "mcp_auto_interview", note_s)
+                    events.append({"application_id": aid, "from": "interview_scheduled", "to": nxt, "score": pct})
+                    dirty = True
+
+        if dirty:
+            _save_csv_safe(apps_df, apps_path, APPLICATIONS_COLUMNS)
+            _save_csv_safe(logs_df, logs_path, log_cols)
+
+        return {"status": "completed", "processed_count": len(events), "transitions": events}
     except Exception as exc:
         return {"error": str(exc)}
 
